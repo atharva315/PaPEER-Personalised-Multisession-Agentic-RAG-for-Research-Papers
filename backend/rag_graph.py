@@ -1,11 +1,9 @@
-import os
 import sqlite3
 import warnings
 from typing import Annotated
 
 warnings.filterwarnings("ignore", message="The default value of `allowed_objects`")
 
-from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
@@ -17,6 +15,7 @@ from backend.config import (
     GEMINI_CHAT_MODEL,
     GEMINI_MAX_RETRIES,
     GEMINI_TIMEOUT,
+    TAVILY_API_KEY,
 )
 from backend.llm_utils import content_to_text
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -29,7 +28,6 @@ from tavily import TavilyClient
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.vector_store import search as vs_search
 
-load_dotenv()
 
 
 def build_gemini_model(thinking_level: str = "low"):
@@ -144,7 +142,7 @@ def web_search(
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
-    client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    client = TavilyClient(api_key=TAVILY_API_KEY)
     results = client.search(optimized_query, max_results=max_results)
     if not results.get("results"):
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
@@ -285,7 +283,7 @@ verification_llm = agent_llm.with_structured_output(
 
 def verify_claim_node(state: RAGState) -> dict:
     claim = content_to_text(state["messages"][-1].content)
-    tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
 
     # General web search for recent work superseding the claim
     general_results = tavily_client.search(
