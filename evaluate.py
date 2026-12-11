@@ -212,7 +212,7 @@ def main() -> None:
         json.dumps(summary, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    print(f"\\nResults saved to {results_path}.")
+    print(f"\nResults saved to {results_path}.")
 
 
 if __name__ == "__main__":
