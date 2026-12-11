@@ -1,6 +1,4 @@
 
-import os
-
 from langchain_classic.embeddings import CacheBackedEmbeddings
 from langchain_classic.storage import LocalFileStore
 from langchain_core.documents import Document
@@ -13,6 +11,8 @@ from qdrant_client.models import Distance, VectorParams
 from backend.config import (
     PROJECT_ROOT,
     GOOGLE_API_KEY,
+    QDRANT_URL,
+    QDRANT_API_KEY,
     GEMINI_EMBEDDING_MODEL,
     GEMINI_EMBEDDING_DIM,
 )
@@ -79,8 +79,8 @@ embeddings = CacheBackedEmbeddings.from_bytes_store(
 # --------------------------------------------------
 
 qdrant_client = QdrantClient(
-    url=os.environ["QDRANT_URL"],
-    api_key=os.environ["QDRANT_API_KEY"],
+    url=QDRANT_URL,
+    api_key=QDRANT_API_KEY,
     timeout=120,
 )
 
