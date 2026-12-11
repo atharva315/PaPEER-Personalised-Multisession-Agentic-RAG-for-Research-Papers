@@ -2,6 +2,8 @@
 
 A conversational AI assistant for students and researchers to upload, explore, and verify academic papers through natural language chat.
 
+The application uses Gemini for chat inference and text embeddings, Qdrant Cloud for vector retrieval, Tavily for web search, LangGraph for orchestration, and SQLite for conversation checkpoints.
+
 ---
 
 ## Project Description
@@ -100,15 +102,21 @@ All keys are loaded from a `.env` file in the project root via `python-dotenv`.
 
 | Variable | Purpose | Where to Get It |
 |---|---|---|
-| `OPENAI_API_KEY` | LLM inference (`gpt-5-mini`) and embeddings (`text-embedding-3-small`) | [platform.openai.com](https://platform.openai.com) |
+| `GOOGLE_API_KEY` | Gemini chat inference and Gemini embeddings | [Google AI Studio](https://aistudio.google.com/apikey) |
 | `TAVILY_API_KEY` | Web search for current developments and claim verification | [tavily.com](https://tavily.com) |
 | `QDRANT_URL` | Qdrant Cloud endpoint for the vector store | [cloud.qdrant.io](https://cloud.qdrant.io) |
 | `QDRANT_API_KEY` | Authentication for Qdrant Cloud | [cloud.qdrant.io](https://cloud.qdrant.io) |
 
 `.env` file format:
 ```env
-OPENAI_API_KEY=sk-...
-TAVILY_API_KEY=tvly-...
+GOOGLE_API_KEY=your-google-gemini-api-key
+GOOGLE_GENAI_USE_VERTEXAI=false
+GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+GEMINI_EMBEDDING_DIM=3072
+GEMINI_MAX_RETRIES=1
+GEMINI_TIMEOUT=60
+TAVILY_API_KEY=your-tavily-api-key
 QDRANT_URL=https://your-cluster.qdrant.io
 QDRANT_API_KEY=your-qdrant-api-key
 ```
@@ -147,12 +155,12 @@ User Query
 
 ---
 
-## How the Project Is Production Optimized
+## Implementation Details and Operational Notes
 
 | Optimization | Details |
 |---|---|
-| **Embedding cache** | `CacheBackedEmbeddings` writes to `./embedding_cache/` so identical text is never re-embedded across sessions — reduces OpenAI API calls and latency |
-| **Session isolation** | Each session gets its own Qdrant collection (`papeer_{session_id}`) and a separate LangGraph SQLite checkpointer thread — prevents cross-session data leakage |
+| **Embedding cache** | `CacheBackedEmbeddings` writes to `./embedding_cache/` so identical text is not re-embedded repeatedly — reduces Gemini embedding API calls and latency |
+| **Session isolation** | Each local app session gets its own Qdrant collection (`papeer_{session_id}`) and a separate LangGraph SQLite checkpointer thread. This separates local sessions, but authentication and per-user authorization are not implemented yet; add those before exposing the app to multiple public users. |
 | **Graph caching** | The LangGraph graph is built once with `@st.cache_resource` and reused across all Streamlit reruns |
 | **Streaming responses** | `graph.stream()` is used with message mode so responses appear token-by-token rather than waiting for the full generation |
 | **Session persistence** | `sessions.json` persists session metadata; SQLite stores full conversation state — app restarts restore the previous session seamlessly |
@@ -166,7 +174,7 @@ User Query
 
 | Constraint | Why |
 |---|---|
-| **Max 3 query rewrites** | The RAG graph caps query rewrites at 3 retries before falling back to a plain LLM answer. Without this cap, ambiguous or unanswerable queries would loop indefinitely, burning API tokens and blocking the user |
+| **Max 3 query rewrites** | The RAG graph bounds retrieval attempts and permits one query rewrite before generating a fallback answer. Without this cap, ambiguous or unanswerable queries would loop indefinitely, burning API tokens and blocking the user |
 | **Chunk size 1000 / overlap 200** | Balances retrieval precision (smaller = more focused) against context preservation across chunk boundaries. The 200-char overlap ensures sentences split across chunks are still retrievable |
 | **Tavily max 3 results for `/btw`** | Keeps the context window manageable for side-channel queries that are intentionally lightweight and unsaved |
 | **`/btw` exchanges not stored** | These are deliberately out-of-context questions. Storing them would pollute session history and confuse the LLM's understanding of the paper-focused conversation |
