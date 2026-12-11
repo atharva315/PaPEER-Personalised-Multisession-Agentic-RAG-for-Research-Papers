@@ -16,6 +16,17 @@ GOOGLE_API_KEY = (
 if not GOOGLE_API_KEY:
     raise RuntimeError("Google Gemini API key is missing.")
 
+# External service credentials
+QDRANT_URL = os.getenv("QDRANT_URL")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+
+if not QDRANT_URL or not QDRANT_API_KEY:
+    raise RuntimeError("QDRANT_URL and QDRANT_API_KEY must be configured.")
+
+if not TAVILY_API_KEY:
+    raise RuntimeError("TAVILY_API_KEY is missing.")
+
 # LLM configuration
 GEMINI_CHAT_MODEL = os.getenv(
     "GEMINI_CHAT_MODEL",
