@@ -10,6 +10,7 @@ from backend.config import (
     GEMINI_CHAT_MODEL,
     GEMINI_MAX_RETRIES,
     GEMINI_TIMEOUT,
+    TAVILY_API_KEY,
 )
 
 from backend.models import BtwRouteDecision
@@ -47,7 +48,7 @@ def handle_btw(query: str) -> Generator[str, None, None]:
     ).invoke({"query": query})
 
     if decision.needs_web_search:
-        client = TavilyClient()
+        client = TavilyClient(api_key=TAVILY_API_KEY)
         results = client.search(query, max_results=3)
 
         search_results = results.get("results", [])
