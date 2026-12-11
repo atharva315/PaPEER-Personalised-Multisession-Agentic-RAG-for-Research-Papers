@@ -1,6 +1,5 @@
 import os
 import sqlite3
-from urllib import response
 import warnings
 from typing import Annotated
 
@@ -285,7 +284,7 @@ verification_llm = agent_llm.with_structured_output(
 
 
 def verify_claim_node(state: RAGState) -> dict:
-    claim = state["messages"][-1].content
+    claim = content_to_text(state["messages"][-1].content)
     tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
 
     # General web search for recent work superseding the claim
@@ -354,8 +353,8 @@ def generate_answer_node(state: RAGState) -> dict:
             else:
                 context = "\n\n---\n\n".join(doc.page_content for doc in docs)
                 prompt = f"Answer the question using this context:\n\n{context}\n\nQuestion: {query}"
-                answer = llm.invoke([{"role": "user", "content": prompt}])
-                answer = content_to_text(response.content)
+                answer_response = llm.invoke([{"role": "user", "content": prompt}])
+                answer = content_to_text(answer_response.content)
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
@@ -385,8 +384,8 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        answer = llm.invoke([{"role": "user", "content": prompt}])
-        answer = content_to_text(response.content)
+        answer_response = llm.invoke([{"role": "user", "content": prompt}])
+        answer = content_to_text(answer_response.content)
     return {"answer": answer, "messages": [AIMessage(content=answer)]}
 
 
