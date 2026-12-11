@@ -1,4 +1,5 @@
 import json
+import logging
 import tempfile
 import uuid
 from datetime import datetime
@@ -15,7 +16,7 @@ from backend.config import (
     GEMINI_TIMEOUT,
 )
 
-from backend.llm_utils import content_to_text
+from backend.llm_utils import content_to_text, user_facing_error
 
 from backend.btw_handler import handle_btw
 from backend.paper_loader import load_arxiv, load_document, load_webpage
@@ -23,6 +24,8 @@ from backend.rag_graph import build_graph
 from backend.vector_store import add_paper, list_papers
 
 st.set_page_config(page_title="Papeer", page_icon="📚", layout="centered")
+
+logger = logging.getLogger(__name__)
 
 
 @st.cache_resource
@@ -59,9 +62,7 @@ def _serialize_state(values: dict) -> dict:
                 {
                     "type": type(m).__name__,
                     "content": (
-                        m.content[:300]
-                        if isinstance(m.content, str)
-                        else repr(m.content)[:300]
+                        content_to_text(m.content)[:300]
                     ),
                 }
                 for m in (v or [])
@@ -339,10 +340,14 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
             else:
                 placeholder = st.empty()
                 response_text = ""
-                for chunk in handle_btw(query):
-                    response_text += chunk
-                    placeholder.markdown(response_text + "▌")
-                placeholder.markdown(response_text)
+                try:
+                    for chunk in handle_btw(query):
+                        response_text += chunk
+                        placeholder.markdown(response_text + "▌")
+                    placeholder.markdown(response_text)
+                except Exception as exc:
+                    logger.exception("PaPEER /btw request failed")
+                    st.error(user_facing_error(exc))
             st.caption("Side channel — not saved to session history.")
 
     else:
@@ -381,27 +386,56 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         with st.chat_message("assistant"):
             placeholder = st.empty()
             response_text = ""
+            stream_error = None
 
-            for chunk, metadata in graph.stream(input_state, config, stream_mode="messages"):
-                if (
-                   metadata.get("langgraph_node") == "generate_answer" and hasattr(chunk, "content")):
-                    chunk_text = content_to_text(chunk.content)
+            try:
+                for chunk, metadata in graph.stream(
+                    input_state,
+                    config,
+                    stream_mode="messages",
+                ):
+                    if (
+                        metadata.get("langgraph_node") == "generate_answer"
+                        and hasattr(chunk, "content")
+                    ):
+                        chunk_text = content_to_text(chunk.content)
+                        if chunk_text:
+                            response_text += chunk_text
+                            placeholder.markdown(response_text + "▌")
+            except Exception as exc:
+                stream_error = exc
+                logger.exception("PaPEER LangGraph execution failed")
 
-                    if chunk_text:
-                      response_text += chunk_text
-                      placeholder.markdown(response_text + "▌")
+            if stream_error is not None:
+                error_message = user_facing_error(stream_error)
+                if response_text:
+                    placeholder.markdown(response_text)
+                    st.warning(error_message)
+                    response_text = f"{response_text}\\n\\n{error_message}"
+                else:
+                    placeholder.error(error_message)
+                    response_text = error_message
 
-            if not response_text:
-                final_values = graph.get_state(config).values
-                response_text = final_values.get("answer") or "No response generated."
+                try:
+                    failed_snapshot = graph.get_state(config)
+                    final_values = failed_snapshot.values if failed_snapshot else {}
+                    state_snapshot = _serialize_state(final_values)
+                except Exception:
+                    state_snapshot = {"execution_error": type(stream_error).__name__}
+            else:
+                final_snapshot = graph.get_state(config)
+                final_values = final_snapshot.values if final_snapshot else {}
+                if not response_text:
+                    response_text = (
+                        content_to_text(final_values.get("answer"))
+                        or "No response generated."
+                    )
 
-            placeholder.markdown(response_text)
+                placeholder.markdown(response_text)
+                state_snapshot = _serialize_state(final_values)
 
-            final_values = graph.get_state(config).values
-            state_snapshot = _serialize_state(final_values)
-
-            with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
-                st.json(state_snapshot)
+                with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
+                    st.json(state_snapshot)
 
         st.session_state.chats[active_sid].append(
             {
