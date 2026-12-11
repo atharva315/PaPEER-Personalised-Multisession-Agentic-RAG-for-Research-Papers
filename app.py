@@ -6,7 +6,16 @@ from pathlib import Path
 
 import streamlit as st
 from langchain_core.messages import HumanMessage
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from backend.config import (
+    GOOGLE_API_KEY,
+    GEMINI_CHAT_MODEL,
+    GEMINI_MAX_RETRIES,
+    GEMINI_TIMEOUT,
+)
+
+from backend.llm_utils import content_to_text
 
 from backend.btw_handler import handle_btw
 from backend.paper_loader import load_arxiv, load_document, load_webpage
@@ -22,7 +31,13 @@ def get_graph():
 
 
 SESSIONS_FILE = Path("sessions.json")
-_rename_llm = ChatOpenAI(model="gpt-5-mini")
+_rename_llm = ChatGoogleGenerativeAI(
+    model=GEMINI_CHAT_MODEL,
+    api_key=GOOGLE_API_KEY,
+    max_retries=GEMINI_MAX_RETRIES,
+    timeout=GEMINI_TIMEOUT,
+    thinking_level="minimal",
+)
 
 
 def load_sessions() -> dict:
@@ -76,7 +91,7 @@ def generate_session_name(first_message: str) -> str:
                 {"role": "user", "content": first_message[:500]},
             ]
         )
-        return response.content.strip()
+        return content_to_text(response.content).strip()
     except Exception:
         return "New Session"
 
@@ -114,7 +129,7 @@ def load_session_chats(session_id: str) -> list[dict]:
         turn = 0
         for msg in state.values.get("messages", []):
             type_name = type(msg).__name__
-            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            content = content_to_text(msg.content)
             if type_name == "HumanMessage":
                 chats.append({"role": "user", "content": content})
             elif type_name in ("AIMessage", "AIMessageChunk"):
@@ -369,12 +384,12 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
 
             for chunk, metadata in graph.stream(input_state, config, stream_mode="messages"):
                 if (
-                    metadata.get("langgraph_node") == "generate_answer"
-                    and hasattr(chunk, "content")
-                    and chunk.content
-                ):
-                    response_text += chunk.content
-                    placeholder.markdown(response_text + "▌")
+                   metadata.get("langgraph_node") == "generate_answer" and hasattr(chunk, "content")):
+                    chunk_text = content_to_text(chunk.content)
+
+                    if chunk_text:
+                      response_text += chunk_text
+                      placeholder.markdown(response_text + "▌")
 
             if not response_text:
                 final_values = graph.get_state(config).values
