@@ -1,16 +1,23 @@
-import os
 import sqlite3
 import warnings
 from typing import Annotated
 
 warnings.filterwarnings("ignore", message="The default value of `allowed_objects`")
 
-from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import InjectedToolCallId, tool
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from backend.config import (
+    GOOGLE_API_KEY,
+    GEMINI_CHAT_MODEL,
+    GEMINI_MAX_RETRIES,
+    GEMINI_TIMEOUT,
+    TAVILY_API_KEY,
+)
+from backend.llm_utils import content_to_text
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, MessagesState, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode, tools_condition
@@ -21,9 +28,23 @@ from tavily import TavilyClient
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.vector_store import search as vs_search
 
-load_dotenv()
 
-llm = ChatOpenAI(model="gpt-5.4-mini")
+
+def build_gemini_model(thinking_level: str = "low"):
+    return ChatGoogleGenerativeAI(
+        model=GEMINI_CHAT_MODEL,
+        api_key=GOOGLE_API_KEY,
+        max_retries=GEMINI_MAX_RETRIES,
+        timeout=GEMINI_TIMEOUT,
+        thinking_level=thinking_level,
+    )
+
+
+# Main model: routing, rewriting and answer generation
+llm = build_gemini_model("low")
+
+# Agent model: retrieval tool selection and more involved reasoning
+agent_llm = build_gemini_model("medium")
 
 
 # ── State ─────────────────────────────────────────────────────────────────────
@@ -68,7 +89,10 @@ ROUTER_PROMPT = ChatPromptTemplate.from_messages([
     ("human", "{query}"),
 ])
 
-router_chain = ROUTER_PROMPT | llm.with_structured_output(RouterDecision)
+router_chain = ROUTER_PROMPT | llm.with_structured_output(
+    RouterDecision,
+    method="json_schema",
+)
 
 
 def router_node(state: RAGState) -> dict:
@@ -118,7 +142,7 @@ def web_search(
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> list:
     """Search the web for current or supplementary information using Tavily."""
-    client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    client = TavilyClient(api_key=TAVILY_API_KEY)
     results = client.search(optimized_query, max_results=max_results)
     if not results.get("results"):
         return [ToolMessage(content="No web results found.", tool_call_id=tool_call_id)]
@@ -139,7 +163,7 @@ def web_search(
 # ── Retrieval agent singletons ────────────────────────────────────────────────
 
 RETRIEVAL_TOOLS = [retrieve_from_vectorstore, web_search]
-retrieval_llm = llm.bind_tools(RETRIEVAL_TOOLS, parallel_tool_calls=False)
+retrieval_llm = agent_llm.bind_tools(RETRIEVAL_TOOLS)
 base_tool_node = ToolNode(RETRIEVAL_TOOLS)
 
 RETRIEVE_SYSTEM = (
@@ -172,7 +196,10 @@ RELEVANCY_CHECK_SYSTEM = (
     "no useful information.\n\nBe lenient: if there is any substantive overlap, return true."
 )
 
-relevancy_llm = llm.with_structured_output(RelevancyDecision)
+relevancy_llm = llm.with_structured_output(
+    RelevancyDecision,
+    method="json_schema",
+)
 
 QUERY_REWRITE_SYSTEM = (
     "You are a query rewriting assistant for a research paper retrieval system. "
@@ -224,7 +251,7 @@ def query_rewrite_node(state: RAGState) -> dict:
         {"role": "system", "content": QUERY_REWRITE_SYSTEM},
         {"role": "user", "content": f"Original query: {original_query}\n\nWrite an improved search query."},
     ])
-    rewritten = response.content.strip()
+    rewritten = content_to_text(response.content).strip()
     return {
         "messages": [HumanMessage(content=rewritten)],
         "query": rewritten,
@@ -248,12 +275,15 @@ CLAIM_ANALYSIS_PROMPT = (
     "- verdict_summary should be 1-2 sentences suitable for display to the user."
 )
 
-verification_llm = llm.with_structured_output(ClaimVerificationResult)
+verification_llm = agent_llm.with_structured_output(
+    ClaimVerificationResult,
+    method="json_schema",
+)
 
 
 def verify_claim_node(state: RAGState) -> dict:
-    claim = state["messages"][-1].content
-    tavily_client = TavilyClient(api_key=os.environ["TAVILY_API_KEY"])
+    claim = content_to_text(state["messages"][-1].content)
+    tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
 
     # General web search for recent work superseding the claim
     general_results = tavily_client.search(
@@ -321,7 +351,8 @@ def generate_answer_node(state: RAGState) -> dict:
             else:
                 context = "\n\n---\n\n".join(doc.page_content for doc in docs)
                 prompt = f"Answer the question using this context:\n\n{context}\n\nQuestion: {query}"
-                answer = llm.invoke([{"role": "user", "content": prompt}]).content
+                answer_response = llm.invoke([{"role": "user", "content": prompt}])
+                answer = content_to_text(answer_response.content)
 
     elif route == "verify_claim":
         verdict = state.get("claim_verdict", "")
@@ -351,8 +382,8 @@ def generate_answer_node(state: RAGState) -> dict:
 
     else:  # direct_answer
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
-        answer = llm.invoke([{"role": "user", "content": prompt}]).content
-
+        answer_response = llm.invoke([{"role": "user", "content": prompt}])
+        answer = content_to_text(answer_response.content)
     return {"answer": answer, "messages": [AIMessage(content=answer)]}
 
 

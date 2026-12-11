@@ -1,4 +1,5 @@
 import json
+import logging
 import tempfile
 import uuid
 from datetime import datetime
@@ -6,7 +7,16 @@ from pathlib import Path
 
 import streamlit as st
 from langchain_core.messages import HumanMessage
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from backend.config import (
+    GOOGLE_API_KEY,
+    GEMINI_CHAT_MODEL,
+    GEMINI_MAX_RETRIES,
+    GEMINI_TIMEOUT,
+)
+
+from backend.llm_utils import content_to_text, user_facing_error
 
 from backend.btw_handler import handle_btw
 from backend.paper_loader import load_arxiv, load_document, load_webpage
@@ -15,6 +25,8 @@ from backend.vector_store import add_paper, list_papers
 
 st.set_page_config(page_title="Papeer", page_icon="📚", layout="centered")
 
+logger = logging.getLogger(__name__)
+
 
 @st.cache_resource
 def get_graph():
@@ -22,7 +34,13 @@ def get_graph():
 
 
 SESSIONS_FILE = Path("sessions.json")
-_rename_llm = ChatOpenAI(model="gpt-5-mini")
+_rename_llm = ChatGoogleGenerativeAI(
+    model=GEMINI_CHAT_MODEL,
+    api_key=GOOGLE_API_KEY,
+    max_retries=GEMINI_MAX_RETRIES,
+    timeout=GEMINI_TIMEOUT,
+    thinking_level="minimal",
+)
 
 
 def load_sessions() -> dict:
@@ -44,9 +62,7 @@ def _serialize_state(values: dict) -> dict:
                 {
                     "type": type(m).__name__,
                     "content": (
-                        m.content[:300]
-                        if isinstance(m.content, str)
-                        else repr(m.content)[:300]
+                        content_to_text(m.content)[:300]
                     ),
                 }
                 for m in (v or [])
@@ -76,7 +92,7 @@ def generate_session_name(first_message: str) -> str:
                 {"role": "user", "content": first_message[:500]},
             ]
         )
-        return response.content.strip()
+        return content_to_text(response.content).strip()
     except Exception:
         return "New Session"
 
@@ -114,7 +130,7 @@ def load_session_chats(session_id: str) -> list[dict]:
         turn = 0
         for msg in state.values.get("messages", []):
             type_name = type(msg).__name__
-            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            content = content_to_text(msg.content)
             if type_name == "HumanMessage":
                 chats.append({"role": "user", "content": content})
             elif type_name in ("AIMessage", "AIMessageChunk"):
@@ -324,10 +340,14 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
             else:
                 placeholder = st.empty()
                 response_text = ""
-                for chunk in handle_btw(query):
-                    response_text += chunk
-                    placeholder.markdown(response_text + "▌")
-                placeholder.markdown(response_text)
+                try:
+                    for chunk in handle_btw(query):
+                        response_text += chunk
+                        placeholder.markdown(response_text + "▌")
+                    placeholder.markdown(response_text)
+                except Exception as exc:
+                    logger.exception("PaPEER /btw request failed")
+                    st.error(user_facing_error(exc))
             st.caption("Side channel — not saved to session history.")
 
     else:
@@ -366,27 +386,56 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         with st.chat_message("assistant"):
             placeholder = st.empty()
             response_text = ""
+            stream_error = None
 
-            for chunk, metadata in graph.stream(input_state, config, stream_mode="messages"):
-                if (
-                    metadata.get("langgraph_node") == "generate_answer"
-                    and hasattr(chunk, "content")
-                    and chunk.content
+            try:
+                for chunk, metadata in graph.stream(
+                    input_state,
+                    config,
+                    stream_mode="messages",
                 ):
-                    response_text += chunk.content
-                    placeholder.markdown(response_text + "▌")
+                    if (
+                        metadata.get("langgraph_node") == "generate_answer"
+                        and hasattr(chunk, "content")
+                    ):
+                        chunk_text = content_to_text(chunk.content)
+                        if chunk_text:
+                            response_text += chunk_text
+                            placeholder.markdown(response_text + "▌")
+            except Exception as exc:
+                stream_error = exc
+                logger.exception("PaPEER LangGraph execution failed")
 
-            if not response_text:
-                final_values = graph.get_state(config).values
-                response_text = final_values.get("answer") or "No response generated."
+            if stream_error is not None:
+                error_message = user_facing_error(stream_error)
+                if response_text:
+                    placeholder.markdown(response_text)
+                    st.warning(error_message)
+                    response_text = f"{response_text}\n\n{error_message}"
+                else:
+                    placeholder.error(error_message)
+                    response_text = error_message
 
-            placeholder.markdown(response_text)
+                try:
+                    failed_snapshot = graph.get_state(config)
+                    final_values = failed_snapshot.values if failed_snapshot else {}
+                    state_snapshot = _serialize_state(final_values)
+                except Exception:
+                    state_snapshot = {"execution_error": type(stream_error).__name__}
+            else:
+                final_snapshot = graph.get_state(config)
+                final_values = final_snapshot.values if final_snapshot else {}
+                if not response_text:
+                    response_text = (
+                        content_to_text(final_values.get("answer"))
+                        or "No response generated."
+                    )
 
-            final_values = graph.get_state(config).values
-            state_snapshot = _serialize_state(final_values)
+                placeholder.markdown(response_text)
+                state_snapshot = _serialize_state(final_values)
 
-            with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
-                st.json(state_snapshot)
+                with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
+                    st.json(state_snapshot)
 
         st.session_state.chats[active_sid].append(
             {
