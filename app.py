@@ -411,7 +411,7 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 if response_text:
                     placeholder.markdown(response_text)
                     st.warning(error_message)
-                    response_text = f"{response_text}\\n\\n{error_message}"
+                    response_text = f"{response_text}\n\n{error_message}"
                 else:
                     placeholder.error(error_message)
                     response_text = error_message
