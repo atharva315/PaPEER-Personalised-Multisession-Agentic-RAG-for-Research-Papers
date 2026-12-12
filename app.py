@@ -58,15 +58,34 @@ def _serialize_state(values: dict) -> dict:
     out = {}
     for k, v in values.items():
         if k == "messages":
-            out[k] = [
-                {
-                    "type": type(m).__name__,
-                    "content": (
-                        content_to_text(m.content)[:300]
-                    ),
+            serialized_messages = []
+            for message in (v or []):
+                item = {
+                    "type": type(message).__name__,
+                    "content": content_to_text(message.content)[:300],
                 }
-                for m in (v or [])
-            ]
+
+                message_name = getattr(message, "name", None)
+                if message_name:
+                    item["name"] = message_name
+
+                tool_calls = getattr(message, "tool_calls", None) or []
+                if tool_calls:
+                    item["tool_calls"] = [
+                        {
+                            "name": call.get("name"),
+                            "args": call.get("args", {}),
+                        }
+                        for call in tool_calls
+                    ]
+
+                tool_call_id = getattr(message, "tool_call_id", None)
+                if tool_call_id:
+                    item["tool_call_id"] = tool_call_id
+
+                serialized_messages.append(item)
+
+            out[k] = serialized_messages
         elif k == "retrieved_docs":
             out[k] = [
                 {"content": d.page_content[:300], "metadata": d.metadata}
@@ -116,28 +135,64 @@ def create_session() -> str:
     }
     save_sessions(st.session_state.sessions_meta)
     st.session_state.chats[sid] = []
-    st.session_state.turns[sid] = 0
     return sid
 
 
 def load_session_chats(session_id: str) -> list[dict]:
+    """Restore user-facing turns, collapsing legacy duplicate agent answers."""
     config = {"configurable": {"thread_id": session_id}}
     try:
         state = graph.get_state(config)
         if not state or not state.values:
             return []
+
         chats = []
-        turn = 0
+        pending_user = None
+        pending_assistant = None
+
+        def flush_pending_turn() -> None:
+            nonlocal pending_user, pending_assistant
+            if pending_user is not None:
+                chats.append({"role": "user", "content": pending_user})
+                if pending_assistant:
+                    chats.append({"role": "assistant", "content": pending_assistant})
+            pending_user = None
+            pending_assistant = None
+
         for msg in state.values.get("messages", []):
             type_name = type(msg).__name__
-            content = content_to_text(msg.content)
+            content = content_to_text(msg.content).strip()
+            message_name = getattr(msg, "name", None)
+
             if type_name == "HumanMessage":
-                chats.append({"role": "user", "content": content})
+                if not content or message_name == "internal_retrieval_query":
+                    continue
+
+                if pending_user is None:
+                    pending_user = content
+                elif pending_assistant:
+                    # A new real user turn starts after the previous answer.
+                    flush_pending_turn()
+                    pending_user = content
+                # Otherwise this is a legacy, unmarked retrieval rewrite.
+
             elif type_name in ("AIMessage", "AIMessageChunk"):
-                turn += 1
-                chats.append({"role": "assistant", "content": content, "turn": turn, "graph_state": {}})
+                if (
+                    not content
+                    or getattr(msg, "tool_calls", None)
+                    or message_name == "internal_retrieval_agent"
+                ):
+                    continue
+
+                if pending_user is not None and message_name in (None, "assistant_final"):
+                    # Keep only the latest contentful assistant message in this turn.
+                    # This collapses the legacy agent-answer + final-answer pair.
+                    pending_assistant = content
+
+        flush_pending_turn()
         return chats
     except Exception:
+        logger.exception("Could not restore chat history for session %s", session_id)
         return []
 
 
@@ -145,11 +200,6 @@ def switch_session(session_id: str) -> None:
     st.session_state.active_session_id = session_id
     if session_id not in st.session_state.chats:
         st.session_state.chats[session_id] = load_session_chats(session_id)
-    if session_id not in st.session_state.turns:
-        turn_count = sum(1 for m in st.session_state.chats[session_id] if m["role"] == "assistant")
-        st.session_state.turns[session_id] = turn_count
-
-
 graph = get_graph()
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────────
@@ -157,8 +207,6 @@ if "sessions_meta" not in st.session_state:
     st.session_state.sessions_meta = load_sessions()
 if "chats" not in st.session_state:
     st.session_state.chats = {}
-if "turns" not in st.session_state:
-    st.session_state.turns = {}
 if "active_session_id" not in st.session_state:
     if st.session_state.sessions_meta:
         latest = max(
@@ -319,9 +367,6 @@ st.divider()
 for msg in st.session_state.chats.get(active_sid, []):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
-        if msg["role"] == "assistant":
-            with st.expander(f"📊 Graph state · turn {msg['turn']}", expanded=False):
-                st.json(msg["graph_state"])
 
 # ── Chat input ─────────────────────────────────────────────────────────────────
 if prompt := st.chat_input("Ask about your papers, verify a claim, or search the web…"):
@@ -353,17 +398,11 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
     else:
         if active_sid not in st.session_state.chats:
             st.session_state.chats[active_sid] = []
-        if active_sid not in st.session_state.turns:
-            st.session_state.turns[active_sid] = 0
-
         is_first_message = len(st.session_state.chats[active_sid]) == 0
 
         with st.chat_message("user"):
             st.markdown(prompt)
         st.session_state.chats[active_sid].append({"role": "user", "content": prompt})
-        st.session_state.turns[active_sid] += 1
-        current_turn = st.session_state.turns[active_sid]
-
         if is_first_message:
             maybe_rename_session(active_sid, prompt)
 
@@ -384,67 +423,40 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         config = {"configurable": {"thread_id": active_sid}}
 
         with st.chat_message("assistant"):
-            placeholder = st.empty()
-            response_text = ""
-            stream_error = None
-
             try:
-                for chunk, metadata in graph.stream(
-                    input_state,
-                    config,
-                    stream_mode="messages",
-                ):
-                    if (
-                        metadata.get("langgraph_node") == "generate_answer"
-                        and hasattr(chunk, "content")
-                    ):
-                        chunk_text = content_to_text(chunk.content)
-                        if chunk_text:
-                            response_text += chunk_text
-                            placeholder.markdown(response_text + "▌")
+                # generate_answer_node currently uses model.invoke(), not a
+                # token-streaming API. Read the completed graph result once
+                # instead of concatenating messages-mode callback events.
+                with st.spinner("Researching and generating your answer..."):
+                    graph_result = graph.invoke(input_state, config)
+
+                response_text = (
+                    content_to_text(graph_result.get("answer"))
+                    or "No response generated."
+                )
+                st.markdown(response_text)
+
             except Exception as exc:
-                stream_error = exc
                 logger.exception("PaPEER LangGraph execution failed")
-
-            if stream_error is not None:
-                error_message = user_facing_error(stream_error)
-                if response_text:
-                    placeholder.markdown(response_text)
-                    st.warning(error_message)
-                    response_text = f"{response_text}\n\n{error_message}"
-                else:
-                    placeholder.error(error_message)
-                    response_text = error_message
-
-                try:
-                    failed_snapshot = graph.get_state(config)
-                    final_values = failed_snapshot.values if failed_snapshot else {}
-                    state_snapshot = _serialize_state(final_values)
-                except Exception:
-                    state_snapshot = {"execution_error": type(stream_error).__name__}
-            else:
-                final_snapshot = graph.get_state(config)
-                final_values = final_snapshot.values if final_snapshot else {}
-                if not response_text:
-                    response_text = (
-                        content_to_text(final_values.get("answer"))
-                        or "No response generated."
-                    )
-
-                placeholder.markdown(response_text)
-                state_snapshot = _serialize_state(final_values)
-
-                with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
-                    st.json(state_snapshot)
+                response_text = user_facing_error(exc)
+                st.error(response_text)
 
         st.session_state.chats[active_sid].append(
-            {
-                "role": "assistant",
-                "content": response_text,
-                "graph_state": state_snapshot,
-                "turn": current_turn,
-            }
+            {"role": "assistant", "content": response_text}
         )
 
         if is_first_message:
             st.rerun()
+
+# ── Latest graph state for the active chat ─────────────────────────────────────
+try:
+    latest_snapshot = graph.get_state(
+        {"configurable": {"thread_id": active_sid}}
+    )
+    if latest_snapshot and latest_snapshot.values:
+        with st.expander("📊 Latest Graph State", expanded=False):
+            st.json(_serialize_state(latest_snapshot.values))
+except Exception:
+    logger.exception(
+        "Could not load the latest graph state for session %s", active_sid
+    )

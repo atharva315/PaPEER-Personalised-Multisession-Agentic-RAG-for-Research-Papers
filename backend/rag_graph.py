@@ -163,7 +163,7 @@ def web_search(
 # ── Retrieval agent singletons ────────────────────────────────────────────────
 
 RETRIEVAL_TOOLS = [retrieve_from_vectorstore, web_search]
-retrieval_llm = agent_llm.bind_tools(RETRIEVAL_TOOLS)
+retrieval_llm = agent_llm.bind_tools(RETRIEVAL_TOOLS, tool_choice="any")
 base_tool_node = ToolNode(RETRIEVAL_TOOLS)
 
 RETRIEVE_SYSTEM = (
@@ -180,8 +180,10 @@ RETRIEVE_SYSTEM = (
     "Choose the right source based on the question:\n"
     "- Questions about the uploaded papers → use retrieve_from_vectorstore\n"
     "- Questions about current events, recent developments, or supplementary information → use web_search\n"
-    "- Call only one tool per turn.\n\n"
-    "Do NOT produce a final answer. Only call tools to collect context."
+    "- Issue at most ONE tool call in a single response. Never request both tools in parallel.\n"
+    "- After receiving a tool result, inspect it before deciding whether another sequential tool call is needed.\n"
+    "- Stop calling tools when the available context is sufficient. The graph allows at most three sequential tool calls.\n\n"
+    "Do NOT produce a final answer or explanatory prose. Only call tools to collect context."
 )
 
 
@@ -214,25 +216,64 @@ QUERY_REWRITE_SYSTEM = (
 
 def agent_node(state: RAGState) -> dict:
     current_attempts = state.get("retrieval_attempts", 0)
-    # Once at the cap, use plain LLM so the agent cannot emit more tool calls.
-    # This prevents orphaned tool_call IDs from entering the persisted message history.
-    # retrieval llm --> tool call --> tool result
-    # llm --> no tools are bounded --> tool call
-    lm = llm if current_attempts >= MAX_RETRIEVAL_ATTEMPTS else retrieval_llm
+
+    # Retrieval is bounded. Once the budget is used, grade the collected context.
+    if current_attempts >= MAX_RETRIEVAL_ATTEMPTS:
+        return {}
+
     messages = [{"role": "system", "content": RETRIEVE_SYSTEM}] + state["messages"]
-    response = lm.invoke(messages)
-    updates: dict = {"messages": [response]}
-    if getattr(response, "tool_calls", None):
-        updates["retrieval_attempts"] = current_attempts + 1
-    return updates
+    response = retrieval_llm.invoke(messages)
+
+    # This node is only a tool-selection agent. It must never create a
+    # user-facing answer; only generate_answer_node is allowed to do that.
+    tool_calls = getattr(response, "tool_calls", None) or []
+    if not tool_calls:
+        return {}
+
+    # Gemini supports parallel function calls, and LangGraph ToolNode executes
+    # every call in the last AIMessage in parallel. The two tools both update
+    # retrieved_docs, so execute only the first selected call in this iteration.
+    if len(tool_calls) > 1:
+        tool_calls = tool_calls[:1]
+
+    response = response.model_copy(
+        update={
+            "name": "internal_retrieval_agent",
+            "tool_calls": tool_calls,
+        }
+    )
+    return {
+        "messages": [response],
+        "retrieval_attempts": current_attempts + 1,
+    }
+
+
+def _dedupe_docs(docs: list[Document]) -> list[Document]:
+    """Remove chunks already collected by earlier sequential retrieval calls."""
+    seen: set[tuple] = set()
+    unique_docs: list[Document] = []
+    for doc in docs:
+        metadata = doc.metadata or {}
+        key = (
+            doc.page_content.strip(),
+            metadata.get("title"),
+            metadata.get("page"),
+            metadata.get("start_index"),
+            metadata.get("url"),
+        )
+        if key[0] and key not in seen:
+            seen.add(key)
+            unique_docs.append(doc)
+    return unique_docs
 
 
 def relevancy_check_node(state: RAGState) -> dict:
     query = state["query"]
-    docs = state.get("retrieved_docs") or []
+    docs = _dedupe_docs(state.get("retrieved_docs") or [])
+    if not docs:
+        return {"is_relevant": False, "retrieved_docs": []}
+
     doc_snippets = "\n\n---\n\n".join(doc.page_content[:300] for doc in docs[:3])
-    if not doc_snippets:
-        return {"is_relevant": False}
     prompt = (
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
@@ -241,7 +282,10 @@ def relevancy_check_node(state: RAGState) -> dict:
         {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
         {"role": "user", "content": prompt},
     ])
-    return {"is_relevant": decision.is_relevant}
+    return {
+        "is_relevant": decision.is_relevant,
+        "retrieved_docs": docs,
+    }
 
 
 def query_rewrite_node(state: RAGState) -> dict:
@@ -253,7 +297,7 @@ def query_rewrite_node(state: RAGState) -> dict:
     ])
     rewritten = content_to_text(response.content).strip()
     return {
-        "messages": [HumanMessage(content=rewritten)],
+        "messages": [HumanMessage(content=rewritten, name="internal_retrieval_query")],
         "query": rewritten,
         "retrieved_docs": [],
         "retrieval_attempts": 0,
@@ -384,7 +428,10 @@ def generate_answer_node(state: RAGState) -> dict:
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
         answer_response = llm.invoke([{"role": "user", "content": prompt}])
         answer = content_to_text(answer_response.content)
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    return {
+        "answer": answer,
+        "messages": [AIMessage(content=answer, name="assistant_final")],
+    }
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
@@ -403,8 +450,8 @@ def agent_routing(state: RAGState) -> str:
     tc = tools_condition(state)
     if tc == "tools":
         return "retrieval"
-    if state.get("retrieval_attempts", 0) >= MAX_RETRIEVAL_ATTEMPTS:
-        return "generate_answer"
+    # Once the chosen tool has returned (or the agent declines to call one),
+    # assess the collected context before answering or rewriting the query.
     return "relevancy_check"
 
 
@@ -447,7 +494,6 @@ def build_graph(db_path: str = "checkpoints.db"):
         {
             "retrieval": "retrieval",
             "relevancy_check": "relevancy_check",
-            "generate_answer": "generate_answer",
         },
     )
     graph.add_edge("retrieval", "agent_node")
