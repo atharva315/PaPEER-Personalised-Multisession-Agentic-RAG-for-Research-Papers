@@ -163,7 +163,7 @@ def web_search(
 # ── Retrieval agent singletons ────────────────────────────────────────────────
 
 RETRIEVAL_TOOLS = [retrieve_from_vectorstore, web_search]
-retrieval_llm = agent_llm.bind_tools(RETRIEVAL_TOOLS)
+retrieval_llm = agent_llm.bind_tools(RETRIEVAL_TOOLS, tool_choice="any")
 base_tool_node = ToolNode(RETRIEVAL_TOOLS)
 
 RETRIEVE_SYSTEM = (
