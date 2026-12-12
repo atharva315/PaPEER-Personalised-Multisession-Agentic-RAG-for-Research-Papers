@@ -1,209 +1,284 @@
-# Papeer — Research Paper Assistant
+# PaPEER — Research Paper Assistant
 
-A conversational AI assistant for students and researchers to upload, explore, and verify academic papers through natural language chat.
+A personal, multi-session research assistant that lets you upload academic papers, ask questions about them, verify claims against recent literature, and use web search through a conversational interface.
 
-The application uses Gemini for chat inference and text embeddings, Qdrant Cloud for vector retrieval, Tavily for web search, LangGraph for orchestration, and SQLite for conversation checkpoints.
+PaPEER is built with **Streamlit, LangGraph, LangChain, Gemini, Qdrant Cloud, Tavily, and SQLite**.
 
----
-
-## Project Description
-
-Papeer is a Retrieval-Augmented Generation (RAG) application built with LangGraph, LangChain, and Streamlit. Users upload research papers (PDF, TXT, Markdown, web URL, or ArXiv ID) into isolated sessions, then ask questions about them. The system routes each query intelligently — answering directly from paper content, searching the web for current developments, or verifying whether a claim from a paper has been superseded by newer research.
+> **Project status:** The Gemini integration and current chat/graph-state fixes are implemented and have been tested locally by the project owner. Further RAG-quality improvements and deployment validation (Docker, AWS, and/or Streamlit Community Cloud) are the next development phases. This README describes the currently implemented baseline, not planned features.
 
 ---
 
-## Target Users
+## Features currently implemented
 
-- **Students** reading and trying to understand dense academic papers
-- **Researchers** who want to quickly cross-reference claims across multiple papers
-- **Literature reviewers** checking whether findings or methods from older papers still hold today
-- **Anyone** who wants a conversational interface to a set of documents without manual reading
-
----
-
-## Features
-
-| Feature | Description |
+| Feature | Current behaviour |
 |---|---|
-| **Paper Q&A** | Ask questions about uploaded papers; the system retrieves relevant chunks and generates grounded answers |
-| **Claim Verification** | Ask the assistant to verify a claim — it searches the web and ArXiv to determine if the claim is current or superseded, and returns links to newer papers if applicable |
-| **Web Search** | For questions about current developments or explicit search requests, live Tavily results are incorporated |
-| **Direct Answers** | General knowledge questions are answered without retrieval or web calls |
-| **`/btw` Command** | A side-channel for off-topic questions outside the session context. The LLM decides to answer directly or search the web. These exchanges are **not stored in session history** |
-| **Multi-session UI** | Open multiple independent sessions simultaneously, each with its own paper collection and conversation history |
-| **Auto Session Naming** | Session titles are automatically generated (3–5 words) from the first message using the LLM |
-| **Multiple Paper Sources** | Load papers via file upload (PDF, TXT, MD), web URL, or ArXiv ID/title search |
-| **Graph State Inspector** | Each assistant turn exposes an expandable JSON view of the LangGraph state for debugging |
-| **Streaming Responses** | Assistant responses stream token-by-token with a cursor animation |
+| Paper Q&A | Ask questions about documents uploaded to the active chat. Retrieved passages are supplied to Gemini for answer generation. |
+| Agentic retrieval | A LangGraph retrieval agent chooses between the session's Qdrant collection and Tavily web search. It can make sequential tool calls, with a bounded attempt limit. |
+| Claim verification | Checks a claim against recent literature using separate general-web and ArXiv-targeted Tavily searches, then generates a verdict and paper links. |
+| Direct answers | Stable general-knowledge questions are answered using Gemini without a Qdrant or Tavily retrieval step. |
+| Multi-session chats | Each chat has a unique session/thread ID, its own LangGraph checkpoint thread, and its own Qdrant collection. |
+| Chat naming and restoration | The first user question is used to generate a session title. Session metadata is stored in `sessions.json`; LangGraph conversation state is stored in SQLite. |
+| Document ingestion | Supports PDF, TXT, Markdown, web pages, and ArXiv papers (by ID or title). |
+| Latest Graph State | One expandable inspector shows the latest LangGraph state for the active chat, including message/tool-call details. |
+| `/btw` side channel | Answers off-topic questions outside the paper-chat workflow. It uses Gemini and may use Tavily for current information; these exchanges are not stored in the active chat history. |
+| Embedding cache | Cached document and query embeddings reduce repeated embedding API calls. |
+
+The application is intended for **personal use** at this stage. It does not implement user authentication or per-user authorization and should not be treated as a secure multi-user service.
 
 ---
 
-## How to Use
+## Application workflow
 
-### 1. Start a session
-Launch the app and a default session is created automatically. Use **New Chat** in the sidebar to start additional sessions.
+### Main chat flow
 
-### 2. Upload papers
-In the sidebar, choose one of three loading methods:
-- **File Upload** — drag and drop a PDF, TXT, or MD file
-- **Web URL** — paste one or more URLs (one per line)
-- **ArXiv** — enter a paper title or ArXiv ID (e.g. `2303.08774`)
+When a user submits a question, Streamlit sends it to the LangGraph workflow using the active chat's `thread_id`.
 
-Loaded papers are listed under "Loaded Papers" in the sidebar.
-
-### 3. Ask questions
-Type in the chat input. Example queries:
-- *"What methodology does the paper use for evaluation?"*
-- *"Verify the claim that encoder-decoder models are the best approach for translation."*
-- *"What are the latest developments in diffusion models?"*
-
-### 4. Use `/btw` for off-topic questions
-Prefix any message with `/btw` to ask a question outside the current paper context. These exchanges are not saved to the session:
+```text
+User question
+     |
+     v
+Router (Gemini structured output)
+     |
+     +---- direct_answer ------------------------------+
+     |                                                 |
+     +---- verify_claim --> Tavily web + ArXiv search  |
+     |                                                 |
+     +---- retrieve --> Retrieval agent                |
+                         |                             |
+                         +--> Qdrant tool (chat papers) |
+                         |                             |
+                         +--> Tavily tool (web search)  |
+                         |                             |
+                         +--> Relevance check           |
+                                  |                     |
+                                  +--> Query rewrite ---+
+                                  |    (at most once)   |
+                                  v
+                           Generate final answer
+                                  |
+                                  v
+                      Store checkpoint and display
+                      one completed answer in Streamlit
 ```
-/btw What is the difference between RLHF and DPO?
-```
+
+### Routing decisions
+
+The router returns exactly one of three routes, defined by `RouterDecision` in `backend/models.py`:
+
+- **`retrieve`** — questions about uploaded papers and questions needing current information. The retrieval agent then selects the appropriate tool: Qdrant for uploaded-paper content or Tavily for current web information.
+- **`verify_claim`** — requests to check whether a paper claim remains valid or has been superseded. This path performs a general web search and an ArXiv-targeted search.
+- **`direct_answer`** — stable general-knowledge questions that do not need external retrieval.
+
+The router itself does **not** choose between Qdrant and Tavily. That choice belongs to the retrieval agent after the router selects `retrieve`.
+
+### Retrieval agent and tool execution
+
+- The retrieval agent is instructed to gather context only; it must not write the final user-facing answer.
+- The agent has two tools: `retrieve_from_vectorstore` and `web_search`.
+- One tool call is retained and executed per agent response. If the model returns multiple tool calls, the graph keeps one before passing the message to LangGraph's `ToolNode`.
+- Tool calls are executed sequentially across agent/tool cycles, not concurrently for the same response.
+- The graph permits up to **three sequential tool calls per retrieval cycle**.
+- Retrieved chunks are deduplicated before relevance evaluation.
+- The current relevance check evaluates the first three retrieved chunks together. If the context is not relevant, the graph may rewrite the query once and retry retrieval.
+- `generate_answer_node()` is the only node that produces the final answer for the main chat flow.
+
+The number of chunks retrieved is selected by the agent through the retriever tool schema (default `k=4`, maximum `k=10`).
+
+### Response rendering and graph inspection
+
+The main chat currently calls `graph.invoke()`, reads the final `answer` field once, and renders it once. The main answer is therefore displayed after graph execution completes; **token-by-token streaming is not currently implemented for the main chat**.
+
+The `Latest Graph State` expander displays the active chat's latest checkpoint snapshot. It includes message types, message content previews, tool-call names/arguments where present, retrieved document previews, and the other state fields. LangGraph may retain multiple internal checkpoints during a turn; the UI intentionally shows one latest snapshot rather than a separate panel for every internal message.
+
+The `/btw` side channel is separate and streams its generated response. It does not read or write the chat's Qdrant collection or LangGraph checkpoint history.
 
 ---
 
-## Installation
+## Technology stack
 
-Papeer uses [uv](https://github.com/astral-sh/uv) for dependency management.
-
-```bash
-# Clone the repository
-git clone <repo-url>
-cd rag-papeer-project
-
-# Install all dependencies
-uv sync
-
-# Copy the example env file and fill in your keys
-cp .env.example .env
-
-# Run the Streamlit app
-uv run streamlit run app.py
-```
-
-To add a new dependency:
-```bash
-uv add <package-name>
-```
-
-To run a backend module directly (useful during development):
-```bash
-uv run python -m backend.<module_name>
-```
-
----
-
-## Required API Keys
-
-All keys are loaded from a `.env` file in the project root via `python-dotenv`.
-
-| Variable | Purpose | Where to Get It |
+| Layer | Technology | Purpose |
 |---|---|---|
-| `GOOGLE_API_KEY` | Gemini chat inference and Gemini embeddings | [Google AI Studio](https://aistudio.google.com/apikey) |
-| `TAVILY_API_KEY` | Web search for current developments and claim verification | [tavily.com](https://tavily.com) |
-| `QDRANT_URL` | Qdrant Cloud endpoint for the vector store | [cloud.qdrant.io](https://cloud.qdrant.io) |
-| `QDRANT_API_KEY` | Authentication for Qdrant Cloud | [cloud.qdrant.io](https://cloud.qdrant.io) |
+| UI | Streamlit | Chat interface, multi-session navigation, uploads, and graph-state inspector |
+| LLM | Google Gemini via `langchain-google-genai` | Routing, retrieval-agent tool selection, relevance decisions, query rewriting, claim-verification synthesis, and final answers |
+| Embeddings | `gemini-embedding-001` | Task-aware document and query embeddings |
+| Vector database | Qdrant Cloud | Session-scoped document chunks and vector search |
+| RAG orchestration | LangGraph | State graph, conditional routing, tool execution, and checkpointing |
+| LLM framework | LangChain | Chat models, tools, prompts, documents, loaders, and embeddings |
+| Web search | Tavily | Current web information and claim-verification searches |
+| Checkpoint storage | SQLite with LangGraph `SqliteSaver` | Persisted chat state, keyed by session/thread ID |
+| Session metadata | JSON (`sessions.json`) | Session IDs, names, creation timestamps, and naming state |
+| Local embedding cache | LangChain `CacheBackedEmbeddings` + `LocalFileStore` | Reuse previously generated embeddings |
+| Dependency management | uv | Python environment and dependency lockfile |
 
-`.env` file format:
+### Gemini configuration
+
+The application loads settings from the project-root `.env` file through `backend/config.py`.
+
+| Environment variable | Purpose | Default / expected value |
+|---|---|---|
+| `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | Gemini authentication | Required |
+| `GEMINI_CHAT_MODEL` | Gemini chat model | `gemini-3.5-flash-lite` |
+| `GEMINI_MAX_RETRIES` | Model retry count | `1` |
+| `GEMINI_TIMEOUT` | Model request timeout in seconds | `60` |
+| `GEMINI_EMBEDDING_MODEL` | Embedding model | `gemini-embedding-001` |
+| `GEMINI_EMBEDDING_DIM` | Embedding dimension | `3072` |
+| `TAVILY_API_KEY` | Tavily web search | Required |
+| `QDRANT_URL` | Qdrant Cloud cluster URL | Required |
+| `QDRANT_API_KEY` | Qdrant Cloud authentication | Required |
+
+Example `.env` file:
+
 ```env
-GOOGLE_API_KEY=your-google-gemini-api-key
+GOOGLE_API_KEY=your-google-api-key
 GOOGLE_GENAI_USE_VERTEXAI=false
+
 GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
-GEMINI_EMBEDDING_MODEL=gemini-embedding-001
-GEMINI_EMBEDDING_DIM=3072
 GEMINI_MAX_RETRIES=1
 GEMINI_TIMEOUT=60
+
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+GEMINI_EMBEDDING_DIM=3072
+
 TAVILY_API_KEY=your-tavily-api-key
 QDRANT_URL=https://your-cluster.qdrant.io
 QDRANT_API_KEY=your-qdrant-api-key
 ```
 
----
-
-## Architecture
-
-```
-app.py (Streamlit UI)
-│
-├── backend/rag_graph.py       — LangGraph RAG workflow (router → retrieve/verify/direct → answer)
-├── backend/btw_handler.py     — Off-topic /btw handler (streaming, not stored in history)
-├── backend/vector_store.py    — Qdrant Cloud vector store with cached embeddings
-├── backend/paper_loader.py    — Multi-source paper loader (PDF, TXT, MD, URL, ArXiv)
-└── backend/models.py          — Pydantic models for routing and structured LLM outputs
-```
-
-### RAG Graph Decision Flow
-
-```
-User Query
-    │
-    ▼
- Router (LLM)
-    │
-    ├── direct_answer ──────────────────────────► Generate Answer
-    │
-    ├── retrieve ──► Agent (retriever + web tools) ──► Relevancy Check
-    │                        │                              │
-    │                        │◄── Query Rewrite (max 3) ────┘
-    │                        └──────────────────────────────► Generate Answer
-    │
-    └── verify_claim ──► Web Search + ArXiv Search ──► Verdict + Paper Links
-```
+Never commit the real `.env` file or expose API keys. The repository includes `.env.example` as a template.
 
 ---
 
-## Implementation Details and Operational Notes
+## Repository layout
 
-| Optimization | Details |
+```text
+PaPEER-Personalised-Multisession-Agentic-RAG-for-Research-Papers/
+|
+|-- app.py                    # Streamlit application, sessions, uploads, chat UI
+|-- backend/
+|   |-- __init__.py
+|   |-- config.py             # Environment configuration and Gemini settings
+|   |-- models.py             # Pydantic models for structured LLM outputs
+|   |-- rag_graph.py          # LangGraph router, agent, tools, checks and answer node
+|   |-- vector_store.py       # Gemini embeddings, cache and Qdrant operations
+|   |-- paper_loader.py       # PDF, TXT, Markdown, web and ArXiv loaders
+|   |-- btw_handler.py        # Separate /btw side-channel flow
+|   |-- llm_utils.py          # Gemini content conversion and safe error helpers
+|
+|-- documents/                # Local evaluation/source documents
+|-- evaluate.py               # RAG evaluation script
+|-- goldens.json              # Evaluation test cases (when generated/provided)
+|-- pyproject.toml            # Project dependencies and metadata
+|-- uv.lock                   # Locked dependency resolution
+|-- Dockerfile                # Container build definition (deployment validation pending)
+|-- DOCKER_GUIDE.md           # Docker guidance
+|-- sessions.json             # Runtime-created session metadata (not source code)
+|-- checkpoints.db            # Runtime-created LangGraph SQLite checkpoints
+|-- embedding_cache/          # Runtime embedding cache
+|-- .env                      # Local secrets; do not commit
+|-- .env.example              # Environment variable template
+```
+
+Runtime data files and directories are created when the application is used. Their presence in the tree depends on whether the app has been run locally.
+
+---
+
+## Session and document isolation
+
+Each chat receives a UUID session ID.
+
+| Component | Isolation mechanism |
 |---|---|
-| **Embedding cache** | `CacheBackedEmbeddings` writes to `./embedding_cache/` so identical text is not re-embedded repeatedly — reduces Gemini embedding API calls and latency |
-| **Session isolation** | Each local app session gets its own Qdrant collection (`papeer_{session_id}`) and a separate LangGraph SQLite checkpointer thread. This separates local sessions, but authentication and per-user authorization are not implemented yet; add those before exposing the app to multiple public users. |
-| **Graph caching** | The LangGraph graph is built once with `@st.cache_resource` and reused across all Streamlit reruns |
-| **Streaming responses** | `graph.stream()` is used with message mode so responses appear token-by-token rather than waiting for the full generation |
-| **Session persistence** | `sessions.json` persists session metadata; SQLite stores full conversation state — app restarts restore the previous session seamlessly |
-| **Temp file cleanup** | Uploaded files are written to a temp path, processed, then deleted regardless of success or failure |
-| **Async evaluation** | The evaluation pipeline uses throttled concurrency (3 workers, 5 s throttle) to stay within API rate limits |
-| **ArXiv reliability** | Claim verification uses two targeted Tavily searches (general web + `site:arxiv.org`) instead of the `arxiv` Python library, which had reliability issues |
+| Chat history and graph state | LangGraph checkpoint `thread_id` equals the chat's session ID |
+| Vector data | Each session uses a Qdrant collection named `papeer_<session_id_with_underscores>` |
+| Sidebar session list | `sessions.json` maps session IDs to session names and creation timestamps |
+| Loaded documents | Displayed from the Qdrant collection belonging to the active session |
+
+This prevents the normal local chat workflow from retrieving papers belonging to a different session. It is **session isolation, not user authentication**. There is currently no login system, user-level access control, or multi-user security boundary.
+
+### Persistence notes
+
+- `sessions.json` stores session metadata.
+- `checkpoints.db` stores the graph's conversation/checkpoint state.
+- Qdrant Cloud stores document chunks, embeddings, and payload metadata.
+- `embedding_cache/` stores local cached embeddings.
+- Uploaded files are written to temporary local files for ingestion and then removed; the vector store contains the processed chunk content and metadata rather than the original uploaded PDF file.
+
+Local SQLite/filesystem persistence is suitable for the current local personal-use workflow. Behaviour on hosted platforms, including what survives restarts or redeployments, has **not yet been fully validated** and is part of the deployment phase.
 
 ---
 
-## Constraints and Why
+## Local setup
 
-| Constraint | Why |
-|---|---|
-| **Max 3 query rewrites** | The RAG graph bounds retrieval attempts and permits one query rewrite before generating a fallback answer. Without this cap, ambiguous or unanswerable queries would loop indefinitely, burning API tokens and blocking the user |
-| **Chunk size 1000 / overlap 200** | Balances retrieval precision (smaller = more focused) against context preservation across chunk boundaries. The 200-char overlap ensures sentences split across chunks are still retrievable |
-| **Tavily max 3 results for `/btw`** | Keeps the context window manageable for side-channel queries that are intentionally lightweight and unsaved |
-| **`/btw` exchanges not stored** | These are deliberately out-of-context questions. Storing them would pollute session history and confuse the LLM's understanding of the paper-focused conversation |
-| **Session-scoped Qdrant collections** | Prevents papers from one session leaking into another. Each collection is namespaced by session UUID |
-| **Claim verification uses two searches** | A general web search catches blog posts and news; an `arxiv.org`-targeted search catches academic superseding work. One search alone misses one of these two important source types |
-| **`k=4` default retrieval chunks** | Balances context richness against prompt length. Too few chunks miss relevant content; too many dilute focus and increase cost |
+### Requirements
 
----
+- Python 3.12 or a compatible version supported by the project
+- [uv](https://docs.astral.sh/uv/)
+- Gemini API key
+- Tavily API key
+- Qdrant Cloud URL and API key
 
-## Evaluation
+### Windows PowerShell
 
-Papeer includes an automated RAG evaluation pipeline (`evaluate.py`) built on [DeepEval](https://github.com/confident-ai/deepeval).
+```powershell
+# Clone the repository
+git clone https://github.com/atharva315/PaPEER-Personalised-Multisession-Agentic-RAG-for-Research-Papers.git
+cd PaPEER-Personalised-Multisession-Agentic-RAG-for-Research-Papers
 
-### Metrics (threshold: 0.7)
+# Install project dependencies into the uv-managed environment
+uv sync
 
-| Metric | What It Measures |
-|---|---|
-| **Contextual Precision** | Are the retrieved chunks relevant to the query? |
-| **Contextual Recall** | Does the retrieved context cover all expected information? |
-| **Contextual Relevancy** | Is the context relevant to both the input and the expected output? |
-| **Answer Relevancy** | Does the generated answer actually address the question? |
-| **Faithfulness** | Is the answer grounded in the retrieved context (no hallucination)? |
+# Create .env from the template and add your own API keys
+Copy-Item .env.example .env
 
-### Running Evaluation
+# Start the Streamlit app
+uv run streamlit run app.py
+```
+
+### macOS / Linux
 
 ```bash
-uv run python evaluate.py
+git clone https://github.com/atharva315/PaPEER-Personalised-Multisession-Agentic-RAG-for-Research-Papers.git
+cd PaPEER-Personalised-Multisession-Agentic-RAG-for-Research-Papers
+
+uv sync
+cp .env.example .env
+uv run streamlit run app.py
 ```
 
-- On first run, synthetic golden test cases are generated from `documents/Openclaw_Research_Report.pdf` and cached to `goldens.json`
-- Results are written to `eval_results.json` with per-test metric scores, pass/fail status, and failure reasons
-- Subsequent runs reuse cached goldens unless `goldens.json` is deleted
+Open the local URL printed by Streamlit (normally `http://localhost:8501`).
+
+Using `uv run` automatically executes the command in the project's managed environment; manual virtual-environment activation is optional.
+
+---
+
+## Evaluation and current validation status
+
+The repository includes `evaluate.py` and the evaluation inputs used by the project. The full evaluation workflow and its metrics should be run and reviewed as part of the upcoming RAG-improvement phase. A completed, reproducible evaluation result is not claimed in this README.
+
+### Verified locally by the project owner
+
+- Streamlit application starts locally with the Gemini/Qdrant/Tavily configuration.
+- File ingestion and retrieval were exercised in the application.
+- Multi-session chat selection and persisted chat history were exercised.
+- Main chat displays one completed answer and one latest Graph State panel.
+- Direct-answer, retrieval, and web-search paths were tested after the duplicate-answer fix.
+
+### Still pending
+
+- Systematic RAG evaluation and retrieval-quality improvements.
+- Validation of the full claim-verification path and evaluation script.
+- Docker build and container runtime validation.
+- Hosted deployment testing on AWS and/or Streamlit Community Cloud.
+- Hosted persistence, restart, resource usage, latency, and operational monitoring checks.
+
+---
+
+## Development roadmap
+
+1. **RAG quality improvements** — improve document chunking, retrieval, relevance assessment, context construction, and answer grounding; evaluate each change against a baseline.
+2. **RAG evaluation** — run repeatable tests for retrieval relevance, answer relevance, and faithfulness; document results.
+3. **Docker validation** — build and test the existing container definition locally.
+4. **Deployment** — compare Streamlit Community Cloud with Docker on AWS EC2, then validate persistence, secrets, reliability, latency, and cost.
+5. **Monitoring and demo readiness** — prepare logs/metrics and a stable interview demonstration.
+
+Only items described under “Features currently implemented” should be treated as existing functionality. Roadmap items are not yet claimed as completed.
