@@ -180,8 +180,10 @@ RETRIEVE_SYSTEM = (
     "Choose the right source based on the question:\n"
     "- Questions about the uploaded papers → use retrieve_from_vectorstore\n"
     "- Questions about current events, recent developments, or supplementary information → use web_search\n"
-    "- Call only one tool per turn.\n\n"
-    "Do NOT produce a final answer. Only call tools to collect context."
+    "- Issue at most ONE tool call in a single response. Never request both tools in parallel.\n"
+    "- After receiving a tool result, inspect it before deciding whether another sequential tool call is needed.\n"
+    "- Stop calling tools when the available context is sufficient. The graph allows at most three sequential tool calls.\n\n"
+    "Do NOT produce a final answer or explanatory prose. Only call tools to collect context."
 )
 
 
@@ -215,33 +217,63 @@ QUERY_REWRITE_SYSTEM = (
 def agent_node(state: RAGState) -> dict:
     current_attempts = state.get("retrieval_attempts", 0)
 
-    # Do not ask an unbound LLM to answer after the retrieval budget is used.
-    # The graph should move directly to relevance evaluation instead.
+    # Retrieval is bounded. Once the budget is used, grade the collected context.
     if current_attempts >= MAX_RETRIEVAL_ATTEMPTS:
         return {}
 
     messages = [{"role": "system", "content": RETRIEVE_SYSTEM}] + state["messages"]
     response = retrieval_llm.invoke(messages)
 
-    # This node is only a tool-selection agent. If the model returns prose
-    # instead of a tool call, discard it; only generate_answer_node may create
-    # a user-facing assistant answer.
-    if not getattr(response, "tool_calls", None):
+    # This node is only a tool-selection agent. It must never create a
+    # user-facing answer; only generate_answer_node is allowed to do that.
+    tool_calls = getattr(response, "tool_calls", None) or []
+    if not tool_calls:
         return {}
 
-    response = response.model_copy(update={"name": "internal_retrieval_agent"})
+    # Gemini supports parallel function calls, and LangGraph ToolNode executes
+    # every call in the last AIMessage in parallel. The two tools both update
+    # retrieved_docs, so execute only the first selected call in this iteration.
+    if len(tool_calls) > 1:
+        tool_calls = tool_calls[:1]
+
+    response = response.model_copy(
+        update={
+            "name": "internal_retrieval_agent",
+            "tool_calls": tool_calls,
+        }
+    )
     return {
         "messages": [response],
         "retrieval_attempts": current_attempts + 1,
     }
 
 
+def _dedupe_docs(docs: list[Document]) -> list[Document]:
+    """Remove chunks already collected by earlier sequential retrieval calls."""
+    seen: set[tuple] = set()
+    unique_docs: list[Document] = []
+    for doc in docs:
+        metadata = doc.metadata or {}
+        key = (
+            doc.page_content.strip(),
+            metadata.get("title"),
+            metadata.get("page"),
+            metadata.get("start_index"),
+            metadata.get("url"),
+        )
+        if key[0] and key not in seen:
+            seen.add(key)
+            unique_docs.append(doc)
+    return unique_docs
+
+
 def relevancy_check_node(state: RAGState) -> dict:
     query = state["query"]
-    docs = state.get("retrieved_docs") or []
+    docs = _dedupe_docs(state.get("retrieved_docs") or [])
+    if not docs:
+        return {"is_relevant": False, "retrieved_docs": []}
+
     doc_snippets = "\n\n---\n\n".join(doc.page_content[:300] for doc in docs[:3])
-    if not doc_snippets:
-        return {"is_relevant": False}
     prompt = (
         f"Question: {query}\n\nRetrieved chunks:\n{doc_snippets}\n\n"
         "Are these chunks relevant to answering the question?"
@@ -250,7 +282,10 @@ def relevancy_check_node(state: RAGState) -> dict:
         {"role": "system", "content": RELEVANCY_CHECK_SYSTEM},
         {"role": "user", "content": prompt},
     ])
-    return {"is_relevant": decision.is_relevant}
+    return {
+        "is_relevant": decision.is_relevant,
+        "retrieved_docs": docs,
+    }
 
 
 def query_rewrite_node(state: RAGState) -> dict:
@@ -401,7 +436,7 @@ def generate_answer_node(state: RAGState) -> dict:
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
 
-MAX_RETRIEVAL_ATTEMPTS = 1
+MAX_RETRIEVAL_ATTEMPTS = 3
 
 
 def route_query(state: RAGState) -> str:
