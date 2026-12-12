@@ -253,7 +253,7 @@ def query_rewrite_node(state: RAGState) -> dict:
     ])
     rewritten = content_to_text(response.content).strip()
     return {
-        "messages": [HumanMessage(content=rewritten)],
+        "messages": [HumanMessage(content=rewritten, name="internal_retrieval_query")],
         "query": rewritten,
         "retrieved_docs": [],
         "retrieval_attempts": 0,
@@ -384,7 +384,10 @@ def generate_answer_node(state: RAGState) -> dict:
         prompt = f"Answer from your knowledge.\n\nQuestion: {query}"
         answer_response = llm.invoke([{"role": "user", "content": prompt}])
         answer = content_to_text(answer_response.content)
-    return {"answer": answer, "messages": [AIMessage(content=answer)]}
+    return {
+        "answer": answer,
+        "messages": [AIMessage(content=answer, name="assistant_final")],
+    }
 
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
