@@ -423,47 +423,21 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
         config = {"configurable": {"thread_id": active_sid}}
 
         with st.chat_message("assistant"):
-            placeholder = st.empty()
-            response_text = ""
-            stream_error = None
-
             try:
-                for chunk, metadata in graph.stream(
-                    input_state,
-                    config,
-                    stream_mode="messages",
-                ):
-                    if (
-                        metadata.get("langgraph_node") == "generate_answer"
-                        and hasattr(chunk, "content")
-                    ):
-                        chunk_text = content_to_text(chunk.content)
-                        if chunk_text:
-                            response_text += chunk_text
-                            placeholder.markdown(response_text + "▌")
+                # generate_answer_node currently uses model.invoke(), not a
+                # token-streaming API. Read the completed graph result once
+                # instead of concatenating messages-mode callback events.
+                graph_result = graph.invoke(input_state, config)
+                response_text = (
+                    content_to_text(graph_result.get("answer"))
+                    or "No response generated."
+                )
+                st.markdown(response_text)
+
             except Exception as exc:
-                stream_error = exc
                 logger.exception("PaPEER LangGraph execution failed")
-
-            if stream_error is not None:
-                error_message = user_facing_error(stream_error)
-                if response_text:
-                    placeholder.markdown(response_text)
-                    st.warning(error_message)
-                    response_text = f"{response_text}\n\n{error_message}"
-                else:
-                    placeholder.error(error_message)
-                    response_text = error_message
-            else:
-                final_snapshot = graph.get_state(config)
-                final_values = final_snapshot.values if final_snapshot else {}
-                if not response_text:
-                    response_text = (
-                        content_to_text(final_values.get("answer"))
-                        or "No response generated."
-                    )
-
-                placeholder.markdown(response_text)
+                response_text = user_facing_error(exc)
+                st.error(response_text)
 
         st.session_state.chats[active_sid].append(
             {"role": "assistant", "content": response_text}
