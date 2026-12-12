@@ -58,15 +58,34 @@ def _serialize_state(values: dict) -> dict:
     out = {}
     for k, v in values.items():
         if k == "messages":
-            out[k] = [
-                {
-                    "type": type(m).__name__,
-                    "content": (
-                        content_to_text(m.content)[:300]
-                    ),
+            serialized_messages = []
+            for message in (v or []):
+                item = {
+                    "type": type(message).__name__,
+                    "content": content_to_text(message.content)[:300],
                 }
-                for m in (v or [])
-            ]
+
+                message_name = getattr(message, "name", None)
+                if message_name:
+                    item["name"] = message_name
+
+                tool_calls = getattr(message, "tool_calls", None) or []
+                if tool_calls:
+                    item["tool_calls"] = [
+                        {
+                            "name": call.get("name"),
+                            "args": call.get("args", {}),
+                        }
+                        for call in tool_calls
+                    ]
+
+                tool_call_id = getattr(message, "tool_call_id", None)
+                if tool_call_id:
+                    item["tool_call_id"] = tool_call_id
+
+                serialized_messages.append(item)
+
+            out[k] = serialized_messages
         elif k == "retrieved_docs":
             out[k] = [
                 {"content": d.page_content[:300], "metadata": d.metadata}
