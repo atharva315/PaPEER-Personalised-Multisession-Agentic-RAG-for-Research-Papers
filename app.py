@@ -1,6 +1,7 @@
 import json
 import logging
 import tempfile
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,7 @@ from backend.config import (
 from backend.llm_utils import content_to_text, user_facing_error
 
 from backend.btw_handler import handle_btw
-from backend.paper_loader import load_arxiv, load_document, load_webpage
+from backend.paper_loader import build_asset_dir, load_arxiv, load_document, load_webpage
 from backend.rag_graph import build_graph
 from backend.vector_store import add_paper, list_papers
 
@@ -274,15 +275,31 @@ with st.sidebar:
                     suffix = Path(f.name).suffix
                     tmp_path = None
                     try:
+                        file_started = time.perf_counter()
                         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                            tmp.write(f.read())
+                            tmp.write(f.getvalue())
                             tmp_path = tmp.name
-                        docs = load_document(tmp_path)
-                        for doc in docs:
-                            doc.metadata["title"] = Path(f.name).stem
+
+                        parse_started = time.perf_counter()
+                        docs = load_document(
+                            tmp_path,
+                            title=Path(f.name).stem,
+                            source_name=f.name,
+                            asset_dir=build_asset_dir(active_sid, f.name),
+                        )
+                        parse_seconds = time.perf_counter() - parse_started
+
+                        index_started = time.perf_counter()
                         add_paper(docs, active_sid)
+                        index_seconds = time.perf_counter() - index_started
+
                         st.session_state[processed_key].add(f.name)
-                        st.success(f"Added: {f.name}")
+                        total_seconds = time.perf_counter() - file_started
+                        st.success(
+                            f"Added: {f.name} ({len(docs)} chunks) — "
+                            f"parse {parse_seconds:.1f}s · embeddings + Qdrant {index_seconds:.1f}s "
+                            f"· total {total_seconds:.1f}s"
+                        )
                     except Exception as e:
                         st.error(f"Failed: {f.name} — {e}")
                     finally:
@@ -307,9 +324,19 @@ with st.sidebar:
             with st.spinner("Loading web pages…"):
                 for url in urls:
                     try:
-                        docs = load_webpage(url)
+                        started = time.perf_counter()
+                        docs = load_webpage(
+                            url,
+                            asset_dir=build_asset_dir(active_sid, url),
+                        )
+                        parse_seconds = time.perf_counter() - started
+                        index_started = time.perf_counter()
                         add_paper(docs, active_sid)
-                        st.success(f"Loaded: {url[:60]}")
+                        index_seconds = time.perf_counter() - index_started
+                        st.success(
+                            f"Loaded: {url[:60]} ({len(docs)} chunks) — "
+                            f"parse {parse_seconds:.1f}s · embeddings + Qdrant {index_seconds:.1f}s"
+                        )
                     except Exception as e:
                         st.error(f"Failed: {url[:60]} — {e}")
             st.rerun()
@@ -328,10 +355,20 @@ with st.sidebar:
         if arxiv_title.strip():
             with st.spinner("Loading from ArXiv…"):
                 try:
-                    docs = load_arxiv(arxiv_title.strip())
+                    started = time.perf_counter()
+                    docs = load_arxiv(
+                        arxiv_title.strip(),
+                        asset_dir=build_asset_dir(active_sid, f"arxiv-{arxiv_title.strip()}"),
+                    )
+                    parse_seconds = time.perf_counter() - started
+                    index_started = time.perf_counter()
                     add_paper(docs, active_sid)
+                    index_seconds = time.perf_counter() - index_started
                     loaded_title = docs[0].metadata.get("title") if docs else arxiv_title.strip()
-                    st.success(f"Loaded: {loaded_title}")
+                    st.success(
+                        f"Loaded: {loaded_title} ({len(docs)} chunks) — "
+                        f"parse {parse_seconds:.1f}s · embeddings + Qdrant {index_seconds:.1f}s"
+                    )
                 except Exception as e:
                     st.error(f"Failed: {e}")
             st.rerun()

@@ -226,7 +226,6 @@ CLAUDE.md
 report.md
 
 # tests
-tests/
 graph_diag.ipynb
 
 
@@ -242,3 +241,7 @@ embedding_cache/
 # Local runtime and generated evaluation output
 sessions.json
 eval_results.json
+
+# Local document assets and downloaded parsing models
+document_assets/
+model_cache/

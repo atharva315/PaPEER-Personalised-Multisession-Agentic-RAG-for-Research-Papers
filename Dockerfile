@@ -2,17 +2,30 @@ FROM python:3.12
 
 WORKDIR /app
 
-# ── Layer 1: install deps (cached until requirements.txt changes) ─────────────
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Local Unstructured PDF layout inference requires system PDF, OCR, libmagic,
+# and image-inference libraries. No remote document-parsing service is used.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libmagic1 \
+    poppler-utils \
+    tesseract-ocr \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
-# ── Layer 2: backend package ───────────────────────────────────────────────────
+# Keep the core application requirements separate from the optional,
+# heavier document-ingestion stack.
+COPY requirements.txt requirements-ingestion.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-ingestion.txt
+
+# Cache local inference model weights and persist extracted document assets.
+ENV DO_NOT_TRACK=true
+ENV HF_HOME=/app/model_cache
+RUN mkdir -p /app/document_assets /app/model_cache
+VOLUME ["/app/document_assets", "/app/model_cache"]
+
 COPY backend/ backend/
-
-# ── Layer 3: documents ─────────────────────────────────────────────────────────
 COPY documents/ documents/
-
-# ── Layer 4: application files (change most often — last for cache efficiency) ─
 COPY app.py .
 COPY evaluate.py .
 COPY main.py .

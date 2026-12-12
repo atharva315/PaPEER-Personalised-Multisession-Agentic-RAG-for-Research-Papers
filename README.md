@@ -18,10 +18,11 @@ PaPEER is built with **Streamlit, LangGraph, LangChain, Gemini, Qdrant Cloud, Ta
 | Direct answers | Stable general-knowledge questions are answered using Gemini without a Qdrant or Tavily retrieval step. |
 | Multi-session chats | Each chat has a unique session/thread ID, its own LangGraph checkpoint thread, and its own Qdrant collection. |
 | Chat naming and restoration | The first user question is used to generate a session title. Session metadata is stored in `sessions.json`; LangGraph conversation state is stored in SQLite. |
-| Document ingestion | Supports PDF, TXT, Markdown, web pages, and ArXiv papers (by ID or title). |
+| Document ingestion | Uses Unstructured locally for text-based PDFs, Markdown, webpages, and ArXiv PDFs; TXT retains the existing text loader. Scanned/image-only PDFs are rejected. |
 | Latest Graph State | One expandable inspector shows the latest LangGraph state for the active chat, including message/tool-call details. |
 | `/btw` side channel | Answers off-topic questions outside the paper-chat workflow. It uses Gemini and may use Tavily for current information; these exchanges are not stored in the active chat history. |
 | Embedding cache | Cached document and query embeddings reduce repeated embedding API calls. |
+| Structured extraction | Unstructured extracts PDF layout, tables, image blocks, and section-aware chunks; Markdown and HTML use format-specific partitioners. |
 
 The application is intended for **personal use** at this stage. It does not implement user authentication or per-user authorization and should not be treated as a secure multi-user service.
 
@@ -91,6 +92,65 @@ The main chat currently calls `graph.invoke()`, reads the final `answer` field o
 The `Latest Graph State` expander displays the active chat's latest checkpoint snapshot. It includes message types, message content previews, tool-call names/arguments where present, retrieved document previews, and the other state fields. LangGraph may retain multiple internal checkpoints during a turn; the UI intentionally shows one latest snapshot rather than a separate panel for every internal message.
 
 The `/btw` side channel is separate and streams its generated response. It does not read or write the chat's Qdrant collection or LangGraph checkpoint history.
+
+---
+
+## Document ingestion and structured extraction
+
+The ingestion layer uses the open-source Unstructured library locally. It does not call the paid Unstructured Transform API.
+
+| Source | Parser and processing |
+|---|---|
+| PDF | Unstructured \`partition_pdf(strategy="hi_res")\`, table-structure inference, and image/table block extraction |
+| Markdown | Unstructured \`partition_md\` |
+| Webpage | Unstructured \`partition_html\`, with HTML tables extracted separately and converted to Markdown |
+| ArXiv | Existing ID/title lookup and PDF download, followed by the same PDF parser |
+| TXT | Existing LangChain \`TextLoader\` and recursive splitter |
+
+### PDF handling
+
+- Before parsing, PaPEER checks that a selectable text layer exists. Scanned/image-only PDFs or PDFs with too little extractable text are rejected. OCR is not used as a fallback for those inputs.
+- PDFs use the local \`hi_res\` strategy so layout detection and table-structure inference can run. This is more computationally expensive than text-only extraction.
+- The extracted elements are converted into LangChain \`Document\` objects.
+- Tables are kept as isolated table elements; structured HTML is converted to Markdown for text embeddings. Oversized table chunks retain their own extracted chunk text.
+- Section-aware \`by_title\` chunking uses a hard maximum of 1,000 characters, a preferred new-chunk threshold of 800 characters, and 200-character overlap. This respects detected headings; it is not an LLM-based semantic topic classifier.
+- Image/table block files are saved under \`document_assets/<session>/...\`. Qdrant metadata stores references to those files. The original uploaded PDF is still a temporary file and is deleted after ingestion.
+
+### Image and table limitations
+
+Gemini's existing \`gemini-embedding-001\` adapter embeds text, not raw image pixels. Figure records use captions and nearby extracted text where available, and the actual image files are retained separately. This change does not implement multimodal image embeddings, vision-language figure descriptions, or image-based semantic search. Those can be evaluated as a later enhancement.
+
+### Installing the optional parser stack
+
+The core project dependency set and \`uv.lock\` remain unchanged. Install the additional document-ingestion dependencies separately:
+
+**Windows PowerShell (Python 3.12):**
+
+\`\`\`powershell
+uv sync --locked
+uv pip install --python .venv\Scripts\python.exe -r requirements-ingestion.txt
+uv run --no-sync streamlit run app.py
+\`\`\`
+
+Install Windows builds of Poppler and Tesseract and add their executable directories to PATH. The optional requirements include the Windows libmagic wheel. Run \`pdftoppm -v\`, \`tesseract --version\`, and \`uv run --no-sync python -c "import magic; print('libmagic OK')"\` to verify system dependencies.
+
+**Linux/macOS:**
+
+\`\`\`bash
+uv sync --locked
+uv pip install -r requirements-ingestion.txt
+uv run --no-sync streamlit run app.py
+\`\`\`
+
+For Linux/Docker, install \`libmagic1\`, \`poppler-utils\`, \`tesseract-ocr\`, \`libgl1\`, \`libglib2.0-0\`, and \`libgomp1\`. The Dockerfile installs these automatically.
+
+See [UNSTRUCTURED_SETUP.md](UNSTRUCTURED_SETUP.md) for details. First-time \`hi_res\` processing may download layout-model weights; Docker configures a persistent model-cache volume. Extracted images are written to \`document_assets/\`, which must also be persisted and is ignored by Git.
+
+Unstructured's optional package telemetry is disabled by PaPEER with \`DO_NOT_TRACK=true\`.
+
+### Ingestion latency
+
+The Streamlit success message reports parsing duration separately from Gemini embedding + Qdrant indexing duration, plus total time for uploaded files. These timings are runtime measurements from the machine and API configuration executing the ingestion; no fixed latency guarantee is claimed.
 
 ---
 

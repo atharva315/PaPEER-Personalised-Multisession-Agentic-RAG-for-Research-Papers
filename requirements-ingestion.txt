@@ -1,0 +1,7 @@
+# Optional local document-ingestion stack; core PaPEER dependencies remain in requirements.txt.
+# PDF hi_res layout/table extraction and Markdown partitioning.
+unstructured[pdf,md]==0.27.39
+
+# Unstructured's python-magic dependency needs a bundled libmagic DLL on many Windows installs.
+# This marker is ignored on Linux/macOS, where libmagic is installed as an OS package.
+python-magic-bin==0.4.14; sys_platform == "win32"
