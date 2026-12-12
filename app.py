@@ -427,7 +427,9 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 # generate_answer_node currently uses model.invoke(), not a
                 # token-streaming API. Read the completed graph result once
                 # instead of concatenating messages-mode callback events.
-                graph_result = graph.invoke(input_state, config)
+                with st.spinner("Researching and generating your answer..."):
+                    graph_result = graph.invoke(input_state, config)
+
                 response_text = (
                     content_to_text(graph_result.get("answer"))
                     or "No response generated."
