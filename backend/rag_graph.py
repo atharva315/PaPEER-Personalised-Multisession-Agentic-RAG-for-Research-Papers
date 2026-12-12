@@ -214,13 +214,17 @@ QUERY_REWRITE_SYSTEM = (
 
 def agent_node(state: RAGState) -> dict:
     current_attempts = state.get("retrieval_attempts", 0)
-    # Once at the cap, use plain LLM so the agent cannot emit more tool calls.
-    # This prevents orphaned tool_call IDs from entering the persisted message history.
-    # retrieval llm --> tool call --> tool result
-    # llm --> no tools are bounded --> tool call
-    lm = llm if current_attempts >= MAX_RETRIEVAL_ATTEMPTS else retrieval_llm
+
+    # Do not ask an unbound LLM to answer after the retrieval budget is used.
+    # The graph should move directly to relevance evaluation instead.
+    if current_attempts >= MAX_RETRIEVAL_ATTEMPTS:
+        return {}
+
     messages = [{"role": "system", "content": RETRIEVE_SYSTEM}] + state["messages"]
-    response = lm.invoke(messages)
+    response = retrieval_llm.invoke(messages)
+
+    # Agent/tool-planning messages are internal graph messages, not final answers.
+    response = response.model_copy(update={"name": "internal_retrieval_agent"})
     updates: dict = {"messages": [response]}
     if getattr(response, "tool_calls", None):
         updates["retrieval_attempts"] = current_attempts + 1
@@ -392,7 +396,7 @@ def generate_answer_node(state: RAGState) -> dict:
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
 
-MAX_RETRIEVAL_ATTEMPTS = 3
+MAX_RETRIEVAL_ATTEMPTS = 1
 
 
 def route_query(state: RAGState) -> str:
@@ -407,7 +411,7 @@ def agent_routing(state: RAGState) -> str:
     if tc == "tools":
         return "retrieval"
     if state.get("retrieval_attempts", 0) >= MAX_RETRIEVAL_ATTEMPTS:
-        return "generate_answer"
+        return "relevancy_check"
     return "relevancy_check"
 
 
