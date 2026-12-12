@@ -223,12 +223,17 @@ def agent_node(state: RAGState) -> dict:
     messages = [{"role": "system", "content": RETRIEVE_SYSTEM}] + state["messages"]
     response = retrieval_llm.invoke(messages)
 
-    # Agent/tool-planning messages are internal graph messages, not final answers.
+    # This node is only a tool-selection agent. If the model returns prose
+    # instead of a tool call, discard it; only generate_answer_node may create
+    # a user-facing assistant answer.
+    if not getattr(response, "tool_calls", None):
+        return {}
+
     response = response.model_copy(update={"name": "internal_retrieval_agent"})
-    updates: dict = {"messages": [response]}
-    if getattr(response, "tool_calls", None):
-        updates["retrieval_attempts"] = current_attempts + 1
-    return updates
+    return {
+        "messages": [response],
+        "retrieval_attempts": current_attempts + 1,
+    }
 
 
 def relevancy_check_node(state: RAGState) -> dict:
@@ -454,7 +459,6 @@ def build_graph(db_path: str = "checkpoints.db"):
         {
             "retrieval": "retrieval",
             "relevancy_check": "relevancy_check",
-            "generate_answer": "generate_answer",
         },
     )
     graph.add_edge("retrieval", "agent_node")
