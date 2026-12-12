@@ -29,6 +29,9 @@ PDF_STRATEGY = "hi_res"
 
 logger = logging.getLogger(__name__)
 
+# Disable Unstructured's optional package telemetry for local document processing.
+os.environ.setdefault("DO_NOT_TRACK", "true")
+
 _text_splitter = RecursiveCharacterTextSplitter(
     chunk_size=CHUNK_SIZE,
     chunk_overlap=CHUNK_OVERLAP,

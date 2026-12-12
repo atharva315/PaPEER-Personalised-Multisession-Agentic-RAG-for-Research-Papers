@@ -101,52 +101,52 @@ The ingestion layer uses the open-source Unstructured library locally. It does n
 
 | Source | Parser and processing |
 |---|---|
-| PDF | Unstructured \`partition_pdf(strategy="hi_res")\`, table-structure inference, and image/table block extraction |
-| Markdown | Unstructured \`partition_md\` |
-| Webpage | Unstructured \`partition_html\`, with HTML tables extracted separately and converted to Markdown |
+| PDF | Unstructured `partition_pdf(strategy="hi_res")`, table-structure inference, and image/table block extraction |
+| Markdown | Unstructured `partition_md` |
+| Webpage | Unstructured `partition_html`, with HTML tables extracted separately and converted to Markdown |
 | ArXiv | Existing ID/title lookup and PDF download, followed by the same PDF parser |
-| TXT | Existing LangChain \`TextLoader\` and recursive splitter |
+| TXT | Existing LangChain `TextLoader` and recursive splitter |
 
 ### PDF handling
 
 - Before parsing, PaPEER checks that a selectable text layer exists. Scanned/image-only PDFs or PDFs with too little extractable text are rejected. OCR is not used as a fallback for those inputs.
-- PDFs use the local \`hi_res\` strategy so layout detection and table-structure inference can run. This is more computationally expensive than text-only extraction.
-- The extracted elements are converted into LangChain \`Document\` objects.
+- PDFs use the local `hi_res` strategy so layout detection and table-structure inference can run. This is more computationally expensive than text-only extraction.
+- The extracted elements are converted into LangChain `Document` objects.
 - Tables are kept as isolated table elements; structured HTML is converted to Markdown for text embeddings. Oversized table chunks retain their own extracted chunk text.
-- Section-aware \`by_title\` chunking uses a hard maximum of 1,000 characters, a preferred new-chunk threshold of 800 characters, and 200-character overlap. This respects detected headings; it is not an LLM-based semantic topic classifier.
-- Image/table block files are saved under \`document_assets/<session>/...\`. Qdrant metadata stores references to those files. The original uploaded PDF is still a temporary file and is deleted after ingestion.
+- Section-aware `by_title` chunking uses a hard maximum of 1,000 characters, a preferred new-chunk threshold of 800 characters, and 200-character overlap. This respects detected headings; it is not an LLM-based semantic topic classifier.
+- Image/table block files are saved under `document_assets/<session>/...`. Qdrant metadata stores references to those files. The original uploaded PDF is still a temporary file and is deleted after ingestion.
 
 ### Image and table limitations
 
-Gemini's existing \`gemini-embedding-001\` adapter embeds text, not raw image pixels. Figure records use captions and nearby extracted text where available, and the actual image files are retained separately. This change does not implement multimodal image embeddings, vision-language figure descriptions, or image-based semantic search. Those can be evaluated as a later enhancement.
+Gemini's existing `gemini-embedding-001` adapter embeds text, not raw image pixels. PDF figure records use captions and nearby extracted text where available, and extracted PDF image files are retained separately. Webpage images are represented by their source URL, alt text, and figure caption; image bytes are not downloaded. This change does not implement multimodal image embeddings, vision-language figure descriptions, or image-based semantic search. Those can be evaluated as a later enhancement.
 
 ### Installing the optional parser stack
 
-The core project dependency set and \`uv.lock\` remain unchanged. Install the additional document-ingestion dependencies separately:
+The core project dependency set and `uv.lock` remain unchanged. Install the additional document-ingestion dependencies separately:
 
 **Windows PowerShell (Python 3.12):**
 
-\`\`\`powershell
+```powershell
 uv sync --locked
 uv pip install --python .venv\Scripts\python.exe -r requirements-ingestion.txt
 uv run --no-sync streamlit run app.py
-\`\`\`
+```
 
-Install Windows builds of Poppler and Tesseract and add their executable directories to PATH. The optional requirements include the Windows libmagic wheel. Run \`pdftoppm -v\`, \`tesseract --version\`, and \`uv run --no-sync python -c "import magic; print('libmagic OK')"\` to verify system dependencies.
+Install Windows builds of Poppler and Tesseract and add their executable directories to PATH. The optional requirements include the Windows libmagic wheel. Run `pdftoppm -v`, `tesseract --version`, and `uv run --no-sync python -c "import magic; print('libmagic OK')"` to verify system dependencies.
 
 **Linux/macOS:**
 
-\`\`\`bash
+```bash
 uv sync --locked
 uv pip install -r requirements-ingestion.txt
 uv run --no-sync streamlit run app.py
-\`\`\`
+```
 
-For Linux/Docker, install \`libmagic1\`, \`poppler-utils\`, \`tesseract-ocr\`, \`libgl1\`, \`libglib2.0-0\`, and \`libgomp1\`. The Dockerfile installs these automatically.
+For Linux/Docker, install `libmagic1`, `poppler-utils`, `tesseract-ocr`, `libgl1`, `libglib2.0-0`, and `libgomp1`. The Dockerfile installs these automatically.
 
-See [UNSTRUCTURED_SETUP.md](UNSTRUCTURED_SETUP.md) for details. First-time \`hi_res\` processing may download layout-model weights; Docker configures a persistent model-cache volume. Extracted images are written to \`document_assets/\`, which must also be persisted and is ignored by Git.
+See [UNSTRUCTURED_SETUP.md](UNSTRUCTURED_SETUP.md) for details. First-time `hi_res` processing may download layout-model weights; Docker configures a persistent model-cache volume. Extracted images are written to `document_assets/`, which must also be persisted and is ignored by Git.
 
-Unstructured's optional package telemetry is disabled by PaPEER with \`DO_NOT_TRACK=true\`.
+Unstructured's optional package telemetry is disabled by PaPEER with `DO_NOT_TRACK=true`.
 
 ### Ingestion latency
 
