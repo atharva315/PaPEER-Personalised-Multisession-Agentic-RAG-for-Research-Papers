@@ -116,7 +116,6 @@ def create_session() -> str:
     }
     save_sessions(st.session_state.sessions_meta)
     st.session_state.chats[sid] = []
-    st.session_state.turns[sid] = 0
     return sid
 
 
@@ -160,11 +159,6 @@ def switch_session(session_id: str) -> None:
     st.session_state.active_session_id = session_id
     if session_id not in st.session_state.chats:
         st.session_state.chats[session_id] = load_session_chats(session_id)
-    if session_id not in st.session_state.turns:
-        turn_count = sum(1 for m in st.session_state.chats[session_id] if m["role"] == "assistant")
-        st.session_state.turns[session_id] = turn_count
-
-
 graph = get_graph()
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────────
@@ -172,8 +166,6 @@ if "sessions_meta" not in st.session_state:
     st.session_state.sessions_meta = load_sessions()
 if "chats" not in st.session_state:
     st.session_state.chats = {}
-if "turns" not in st.session_state:
-    st.session_state.turns = {}
 if "active_session_id" not in st.session_state:
     if st.session_state.sessions_meta:
         latest = max(
@@ -365,17 +357,11 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
     else:
         if active_sid not in st.session_state.chats:
             st.session_state.chats[active_sid] = []
-        if active_sid not in st.session_state.turns:
-            st.session_state.turns[active_sid] = 0
-
         is_first_message = len(st.session_state.chats[active_sid]) == 0
 
         with st.chat_message("user"):
             st.markdown(prompt)
         st.session_state.chats[active_sid].append({"role": "user", "content": prompt})
-        st.session_state.turns[active_sid] += 1
-        current_turn = st.session_state.turns[active_sid]
-
         if is_first_message:
             maybe_rename_session(active_sid, prompt)
 
