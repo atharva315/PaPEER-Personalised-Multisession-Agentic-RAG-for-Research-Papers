@@ -121,23 +121,38 @@ def create_session() -> str:
 
 
 def load_session_chats(session_id: str) -> list[dict]:
+    """Restore only user-facing messages from the persisted LangGraph thread."""
     config = {"configurable": {"thread_id": session_id}}
     try:
         state = graph.get_state(config)
         if not state or not state.values:
             return []
+
         chats = []
-        turn = 0
         for msg in state.values.get("messages", []):
             type_name = type(msg).__name__
             content = content_to_text(msg.content)
+            message_name = getattr(msg, "name", None)
+
             if type_name == "HumanMessage":
-                chats.append({"role": "user", "content": content})
+                # Query rewrites are internal graph inputs, not user messages.
+                if message_name != "internal_retrieval_query" and content.strip():
+                    chats.append({"role": "user", "content": content})
+
             elif type_name in ("AIMessage", "AIMessageChunk"):
-                turn += 1
-                chats.append({"role": "assistant", "content": content, "turn": turn, "graph_state": {}})
+                # Tool-planning messages and empty internal messages are not
+                # user-facing assistant responses.
+                if getattr(msg, "tool_calls", None) or not content.strip():
+                    continue
+
+                # New final answers are explicitly marked. Unnamed messages
+                # are retained for compatibility with existing chat history.
+                if message_name in (None, "assistant_final"):
+                    chats.append({"role": "assistant", "content": content})
+
         return chats
     except Exception:
+        logger.exception("Could not restore chat history for session %s", session_id)
         return []
 
 
@@ -319,9 +334,6 @@ st.divider()
 for msg in st.session_state.chats.get(active_sid, []):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
-        if msg["role"] == "assistant":
-            with st.expander(f"📊 Graph state · turn {msg['turn']}", expanded=False):
-                st.json(msg["graph_state"])
 
 # ── Chat input ─────────────────────────────────────────────────────────────────
 if prompt := st.chat_input("Ask about your papers, verify a claim, or search the web…"):
@@ -415,13 +427,6 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                 else:
                     placeholder.error(error_message)
                     response_text = error_message
-
-                try:
-                    failed_snapshot = graph.get_state(config)
-                    final_values = failed_snapshot.values if failed_snapshot else {}
-                    state_snapshot = _serialize_state(final_values)
-                except Exception:
-                    state_snapshot = {"execution_error": type(stream_error).__name__}
             else:
                 final_snapshot = graph.get_state(config)
                 final_values = final_snapshot.values if final_snapshot else {}
@@ -432,19 +437,23 @@ if prompt := st.chat_input("Ask about your papers, verify a claim, or search the
                     )
 
                 placeholder.markdown(response_text)
-                state_snapshot = _serialize_state(final_values)
-
-                with st.expander(f"📊 Graph state · turn {current_turn}", expanded=False):
-                    st.json(state_snapshot)
 
         st.session_state.chats[active_sid].append(
-            {
-                "role": "assistant",
-                "content": response_text,
-                "graph_state": state_snapshot,
-                "turn": current_turn,
-            }
+            {"role": "assistant", "content": response_text}
         )
 
         if is_first_message:
             st.rerun()
+
+# ── Latest graph state for the active chat ─────────────────────────────────────
+try:
+    latest_snapshot = graph.get_state(
+        {"configurable": {"thread_id": active_sid}}
+    )
+    if latest_snapshot and latest_snapshot.values:
+        with st.expander("📊 Latest Graph State", expanded=False):
+            st.json(_serialize_state(latest_snapshot.values))
+except Exception:
+    logger.exception(
+        "Could not load the latest graph state for session %s", active_sid
+    )
