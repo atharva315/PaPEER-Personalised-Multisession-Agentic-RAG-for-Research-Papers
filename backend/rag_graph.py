@@ -410,8 +410,8 @@ def agent_routing(state: RAGState) -> str:
     tc = tools_condition(state)
     if tc == "tools":
         return "retrieval"
-    if state.get("retrieval_attempts", 0) >= MAX_RETRIEVAL_ATTEMPTS:
-        return "relevancy_check"
+    # Once the chosen tool has returned (or the agent declines to call one),
+    # assess the collected context before answering or rewriting the query.
     return "relevancy_check"
 
 
