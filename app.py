@@ -120,7 +120,7 @@ def create_session() -> str:
 
 
 def load_session_chats(session_id: str) -> list[dict]:
-    """Restore only user-facing messages from the persisted LangGraph thread."""
+    """Restore user-facing turns, collapsing legacy duplicate agent answers."""
     config = {"configurable": {"thread_id": session_id}}
     try:
         state = graph.get_state(config)
@@ -128,33 +128,49 @@ def load_session_chats(session_id: str) -> list[dict]:
             return []
 
         chats = []
-        awaiting_user_message = True
+        pending_user = None
+        pending_assistant = None
+
+        def flush_pending_turn() -> None:
+            nonlocal pending_user, pending_assistant
+            if pending_user is not None:
+                chats.append({"role": "user", "content": pending_user})
+                if pending_assistant:
+                    chats.append({"role": "assistant", "content": pending_assistant})
+            pending_user = None
+            pending_assistant = None
+
         for msg in state.values.get("messages", []):
             type_name = type(msg).__name__
-            content = content_to_text(msg.content)
+            content = content_to_text(msg.content).strip()
             message_name = getattr(msg, "name", None)
 
             if type_name == "HumanMessage":
-                # A second human message before an assistant answer is an
-                # internal retrieval rewrite, including legacy unmarked ones.
-                if (
-                    message_name != "internal_retrieval_query"
-                    and awaiting_user_message
-                    and content.strip()
-                ):
-                    chats.append({"role": "user", "content": content})
-                    awaiting_user_message = False
-
-            elif type_name in ("AIMessage", "AIMessageChunk"):
-                # Tool-planning messages and empty internal messages are not
-                # user-facing assistant responses.
-                if getattr(msg, "tool_calls", None) or not content.strip():
+                if not content or message_name == "internal_retrieval_query":
                     continue
 
-                if message_name in (None, "assistant_final"):
-                    chats.append({"role": "assistant", "content": content})
-                    awaiting_user_message = True
+                if pending_user is None:
+                    pending_user = content
+                elif pending_assistant:
+                    # A new real user turn starts after the previous answer.
+                    flush_pending_turn()
+                    pending_user = content
+                # Otherwise this is a legacy, unmarked retrieval rewrite.
 
+            elif type_name in ("AIMessage", "AIMessageChunk"):
+                if (
+                    not content
+                    or getattr(msg, "tool_calls", None)
+                    or message_name == "internal_retrieval_agent"
+                ):
+                    continue
+
+                if pending_user is not None and message_name in (None, "assistant_final"):
+                    # Keep only the latest contentful assistant message in this turn.
+                    # This collapses the legacy agent-answer + final-answer pair.
+                    pending_assistant = content
+
+        flush_pending_turn()
         return chats
     except Exception:
         logger.exception("Could not restore chat history for session %s", session_id)
