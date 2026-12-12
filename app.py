@@ -128,15 +128,22 @@ def load_session_chats(session_id: str) -> list[dict]:
             return []
 
         chats = []
+        awaiting_user_message = True
         for msg in state.values.get("messages", []):
             type_name = type(msg).__name__
             content = content_to_text(msg.content)
             message_name = getattr(msg, "name", None)
 
             if type_name == "HumanMessage":
-                # Query rewrites are internal graph inputs, not user messages.
-                if message_name != "internal_retrieval_query" and content.strip():
+                # A second human message before an assistant answer is an
+                # internal retrieval rewrite, including legacy unmarked ones.
+                if (
+                    message_name != "internal_retrieval_query"
+                    and awaiting_user_message
+                    and content.strip()
+                ):
                     chats.append({"role": "user", "content": content})
+                    awaiting_user_message = False
 
             elif type_name in ("AIMessage", "AIMessageChunk"):
                 # Tool-planning messages and empty internal messages are not
@@ -144,10 +151,9 @@ def load_session_chats(session_id: str) -> list[dict]:
                 if getattr(msg, "tool_calls", None) or not content.strip():
                     continue
 
-                # New final answers are explicitly marked. Unnamed messages
-                # are retained for compatibility with existing chat history.
                 if message_name in (None, "assistant_final"):
                     chats.append({"role": "assistant", "content": content})
+                    awaiting_user_message = True
 
         return chats
     except Exception:
